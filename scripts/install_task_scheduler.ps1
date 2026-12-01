@@ -1,11 +1,12 @@
 [CmdletBinding()]
 param(
     [string]$Device = "NRF_EPD_7836",
-    [int]$IntervalMinutes = 30,
+    [int]$IntervalMinutes = 10,
     [string]$Page = "",
     [string]$Image = "",
     [string]$TaskSuffix = "",
     [string]$EpdBin = "",
+    [switch]$NoIfChanged,
     [switch]$Uninstall
 )
 
@@ -52,6 +53,11 @@ if (-not [string]::IsNullOrWhiteSpace($Page)) {
     $ArgParts += @("--page", "`"$Page`"")
 } elseif (-not [string]::IsNullOrWhiteSpace($Image)) {
     $ArgParts += @("--image", "`"$Image`"")
+}
+if ($NoIfChanged) {
+    $ArgParts += "--no-if-changed"
+} else {
+    $ArgParts += "--if-changed"
 }
 $Arguments = $ArgParts -join " "
 

@@ -6,13 +6,14 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASE_LABEL="com.epd.ai-quota"
 
 DEVICE="NRF_EPD_7836"
-INTERVAL="1800"
+INTERVAL="600"
 PAGE_OPT=""
 IMAGE_OPT=""
 TASK_SUFFIX=""
 AGY_BIN_OPT="${AGY_BIN:-}"
 CODEX_BIN_OPT="${CODEX_BIN:-}"
 EPDQ_BIN_OPT=""
+IF_CHANGED=1
 NON_INTERACTIVE=0
 UNINSTALL=0
 
@@ -31,6 +32,7 @@ Options:
   --epd-bin <path>      Path to epd-quota/epd-screen executable (default: .venv/bin/epd-quota or PATH)
   --agy-bin <path>      Path to agy binary (auto-detected if omitted)
   --codex-bin <path>    Path to codex binary (auto-detected if omitted)
+  --no-if-changed       Always refresh EPD on every interval instead of skipping unchanged content
   --yes                 Skip interactive prompts and use defaults/flags
   --uninstall           Unload and remove the LaunchAgent plist
   -h, --help            Show this help
@@ -47,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --epd-bin) EPDQ_BIN_OPT="$2"; shift 2 ;;
     --agy-bin) AGY_BIN_OPT="$2"; shift 2 ;;
     --codex-bin) CODEX_BIN_OPT="$2"; shift 2 ;;
+    --no-if-changed) IF_CHANGED=0; shift ;;
     --yes) NON_INTERACTIVE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -121,6 +124,11 @@ if [[ -n "$PAGE_OPT" ]]; then
 elif [[ -n "$IMAGE_OPT" ]]; then
   TARGET_ARGS+=$'\n'"    <string>--image</string>"$'\n'"    <string>$IMAGE_OPT</string>"
 fi
+if [[ "$IF_CHANGED" -eq 1 ]]; then
+  TARGET_ARGS+=$'\n'"    <string>--if-changed</string>"
+else
+  TARGET_ARGS+=$'\n'"    <string>--no-if-changed</string>"
+fi
 
 ENV_EXTRA=""
 if [[ -n "$AGY_BIN_OPT" ]]; then
@@ -172,4 +180,5 @@ echo "  Device:   $DEVICE"
 [[ -n "$PAGE_OPT" ]] && echo "  Page:     $PAGE_OPT"
 [[ -n "$IMAGE_OPT" ]] && echo "  Image:    $IMAGE_OPT"
 echo "  Interval: ${INTERVAL}s"
+echo "  IfChanged: $IF_CHANGED"
 echo "  Log:      $LOG_PATH"
