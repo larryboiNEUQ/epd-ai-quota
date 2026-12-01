@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epd-ai-quota"
+version = "0.1.0"
+description = "Display live Antigravity and Codex AI quotas on a 400x300 BWR EPD-nRF5 e-paper display over BLE"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "bleak>=0.22.0",
+  "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+epd-quota = "epd_ai_quota.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
