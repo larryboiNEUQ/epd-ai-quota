@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import re
+import struct
 import sys
 from collections.abc import Callable
+from datetime import datetime, timedelta
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
-from .models import BatteryReading, EpdProtocol, ImagePlane, RenderedEpdImage, UploadPhase
+from .models import (
+    BatteryReading,
+    EpdProtocol,
+    FirmwareDisplayMode,
+    ImagePlane,
+    RenderedEpdImage,
+    UploadPhase,
+)
 
 EPD_SERVICE_UUID = "62750001-d828-918d-fb46-b6c11c675aec"
 EPD_CONTROL_CHAR_UUID = "62750002-d828-918d-fb46-b6c11c675aec"
@@ -64,6 +73,19 @@ def parse_init_notification(text: str) -> tuple[int, EpdProtocol] | None:
         return None
     protocol = EpdProtocol.RLE_V1A if "rle=1" in trimmed else EpdProtocol.LEGACY_V19
     return mtu, protocol
+
+
+def build_set_time_packet(dt: datetime, mode: FirmwareDisplayMode) -> bytes:
+    """Build EPD-nRF5 0x20 SET_TIME packet: [0x20, uint32_be(unix_ts), int8(tz_hours), uint8(mode)]."""
+    aware = dt.astimezone() if dt.tzinfo is None else dt
+    unix_ts = int(aware.timestamp())
+    if unix_ts < 0 or unix_ts > 0xFFFFFFFF:
+        raise ValueError(f"Unix timestamp out of uint32 range: {unix_ts}")
+    offset = aware.utcoffset() or timedelta(0)
+    tz_hours = int(round(offset.total_seconds() / 3600))
+    if tz_hours < -128 or tz_hours > 127:
+        raise ValueError(f"Timezone offset hours out of int8 range: {tz_hours}")
+    return struct.pack(">BIbB", 0x20, unix_ts, tz_hours, int(mode.value))
 
 
 def _log_ble(message: str) -> None:
@@ -201,3 +223,32 @@ async def upload_image_over_ble(
                 await client.stop_notify(control_char)
             except Exception:
                 pass
+
+
+async def set_firmware_mode_over_ble(
+    device_name: str,
+    mode: FirmwareDisplayMode,
+    timeout_seconds: int = 30,
+) -> None:
+    """Scan for EPD-nRF5 peripheral, send 0x20 SET_TIME with target firmware mode, and wait 18s."""
+    _log_ble(f"Scanning for BLE device '{device_name}'...")
+    device, rssi = await _scan_for_device(device_name, timeout_seconds=timeout_seconds)
+    _log_ble(f"Found {device_name} (RSSI: {f'{rssi}dBm' if rssi is not None else 'n/a'}), connecting...")
+
+    async with BleakClient(device, timeout=float(timeout_seconds)) as client:
+        control_char = client.services.get_characteristic(EPD_CONTROL_CHAR_UUID)
+        if control_char is None:
+            raise BleUploadError(f"EPD control characteristic {EPD_CONTROL_CHAR_UUID} not found")
+
+        now = datetime.now().astimezone()
+        packet = build_set_time_packet(now, mode)
+        try:
+            _log_ble(f"Sending SET_TIME (0x20) for firmware mode '{mode.name.lower()}' ({len(packet)} bytes)...")
+            await client.write_gatt_char(control_char, packet, response=True)
+            _log_ble(f"SET_TIME ack received; waiting {int(REFRESH_SETTLE_SECONDS)}s for e-paper busy cycle...")
+            await asyncio.sleep(REFRESH_SETTLE_SECONDS)
+            _log_ble("Firmware mode switch complete, disconnecting cleanly.")
+        except Exception as exc:
+            if isinstance(exc, BleUploadError):
+                raise
+            raise BleUploadError(f"BLE firmware mode switch failed: {exc}") from exc

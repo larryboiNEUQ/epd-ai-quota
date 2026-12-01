@@ -1,151 +1,28 @@
-"""Cross-platform 400x300 Black/White/Red dashboard renderer and EPD bitmap packer."""
+"""Dynamic 'quota' page rendering Antigravity and Codex quotas."""
 
 from __future__ import annotations
 
-import glob
-import io
-import os
-import sys
-from pathlib import Path
+from dataclasses import replace
 from typing import Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .lunar import format_lunar_date
-from .models import BadgeStyle, BatteryReading, DashboardSnapshot, QuotaRow, QuotaSection, RenderedEpdImage
-
-EPD_WIDTH = 400
-EPD_HEIGHT = 300
-BYTES_PER_ROW_PLANE = EPD_WIDTH // 8  # 50
-PLANE_BYTE_COUNT = BYTES_PER_ROW_PLANE * EPD_HEIGHT  # 15,000
-
-COLOR_BLACK = (0, 0, 0)
-COLOR_WHITE = (255, 255, 255)
-COLOR_RED = (255, 0, 0)
+from ..fetcher import fetch_all_sections
+from ..imaging import (
+    COLOR_BLACK,
+    COLOR_RED,
+    COLOR_WHITE,
+    EPD_HEIGHT,
+    EPD_WIDTH,
+    FontBook,
+    image_to_png_bytes,
+    quantize_and_pack_bwr,
+)
+from ..lunar import format_lunar_date
+from ..models import BadgeStyle, BatteryReading, DashboardSnapshot, QuotaRow, QuotaSection, RenderedEpdImage
+from . import PageContext, PageDefinition, register_page
 
 _WEEKDAYS_ZH: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-
-
-def _discover_cjk_font_candidates() -> list[tuple[str, str]]:
-    """Return ordered list of (path, style_hint) for CJK fonts on the current OS."""
-    candidates: list[tuple[str, str]] = []
-
-    if sys.platform == "darwin":
-        for pattern in (
-            "/System/Library/AssetsV2/com_apple_MobileAsset_Font7/*/AssetData/PingFang.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-        ):
-            for match in sorted(glob.glob(pattern)):
-                candidates.append((match, "pingfang"))
-        candidates.extend([
-            ("/System/Library/Fonts/STHeiti Medium.ttc", "bold"),
-            ("/System/Library/Fonts/STHeiti Light.ttc", "regular"),
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "any"),
-        ])
-    elif sys.platform == "win32":
-        windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-        fonts_dir = windir / "Fonts"
-        candidates.extend([
-            (str(fonts_dir / "msyhbd.ttc"), "bold"),
-            (str(fonts_dir / "msyh.ttc"), "regular"),
-            (str(fonts_dir / "simhei.ttf"), "any"),
-            (str(fonts_dir / "simsun.ttc"), "any"),
-        ])
-    else:
-        known = [
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "bold"),
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "regular"),
-            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", "bold"),
-            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", "regular"),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", "bold"),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "regular"),
-            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "any"),
-            ("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", "any"),
-        ]
-        candidates.extend(known)
-        for root_dir in ("/usr/share/fonts", "/usr/local/share/fonts"):
-            if os.path.isdir(root_dir):
-                for match in sorted(glob.glob(f"{root_dir}/**/*NotoSansCJK*", recursive=True)):
-                    hint = "bold" if "bold" in match.lower() else "regular"
-                    candidates.append((match, hint))
-                for match in sorted(glob.glob(f"{root_dir}/**/*wqy*", recursive=True)):
-                    candidates.append((match, "any"))
-
-    return candidates
-
-
-def _pick_pingfang_index(path: str, bold: bool) -> int:
-    """Inspect PingFang.ttc face names so Semibold/Medium/Regular map accurately across macOS versions."""
-    target_names = ("PingFang SC Semibold", "PingFang SC Medium") if bold else ("PingFang SC Regular", "PingFang SC Medium")
-    for target in target_names:
-        for idx in range(18):
-            try:
-                f = ImageFont.truetype(path, size=14, index=idx)
-                family, style = f.getname()
-                if f"{family} {style}" == target:
-                    return idx
-            except OSError:
-                break
-    return 0
-
-
-class _FontBook:
-    """Cached cross-platform CJK font loader."""
-
-    def __init__(self) -> None:
-        self._regular_spec: tuple[str, int] | None = None
-        self._bold_spec: tuple[str, int] | None = None
-        self._cache: dict[tuple[bool, int], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
-        self._init_specs()
-
-    def _init_specs(self) -> None:
-        candidates = _discover_cjk_font_candidates()
-        for path, hint in candidates:
-            if not os.path.isfile(path):
-                continue
-            if hint == "pingfang":
-                self._regular_spec = (path, _pick_pingfang_index(path, bold=False))
-                self._bold_spec = (path, _pick_pingfang_index(path, bold=True))
-                return
-            if hint == "bold" and self._bold_spec is None:
-                self._bold_spec = (path, 0)
-            elif hint == "regular" and self._regular_spec is None:
-                self._regular_spec = (path, 0)
-            elif hint == "any":
-                if self._regular_spec is None:
-                    self._regular_spec = (path, 0)
-                if self._bold_spec is None:
-                    self._bold_spec = (path, 0)
-
-        if self._regular_spec is None:
-            self._regular_spec = self._bold_spec
-        if self._bold_spec is None:
-            self._bold_spec = self._regular_spec
-
-    def get(self, size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-        key = (bold, size)
-        if key in self._cache:
-            return self._cache[key]
-
-        spec = self._bold_spec if bold else self._regular_spec
-        font: ImageFont.FreeTypeFont | ImageFont.ImageFont
-        if spec is not None:
-            try:
-                font = ImageFont.truetype(spec[0], size=size, index=spec[1])
-            except OSError:
-                font = _load_default_font(size)
-        else:
-            font = _load_default_font(size)
-
-        self._cache[key] = font
-        return font
-
-
-def _load_default_font(size: int) -> ImageFont.ImageFont:
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
 
 
 def format_header_date_weekday(dt: object) -> str:
@@ -154,70 +31,11 @@ def format_header_date_weekday(dt: object) -> str:
     return f"{dt.year}年{dt.month}月{dt.day}日 {weekday}"  # type: ignore[attr-defined]
 
 
-def quantize_and_pack_bwr(
-    image: Image.Image,
-    dark_bg_mask: Image.Image | None = None,
-) -> tuple[Image.Image, bytes, bytes]:
-    """Quantize an RGB image strictly to Black/White/Red and pack EPD-nRF5 MSB-first planes.
-
-    Polarity for EPD-nRF5 threeColor:
-    - BW plane:  1 = white, 0 = black or red
-    - Red plane: 0 = red,   1 = non-red (black or white)
-    """
-    rgb = image.convert("RGB")
-    width, height = rgb.size
-    if width != EPD_WIDTH or height != EPD_HEIGHT:
-        raise ValueError(f"Expected {EPD_WIDTH}x{EPD_HEIGHT} image, got {width}x{height}")
-
-    src = rgb.load()
-    mask_px = dark_bg_mask.convert("L").load() if dark_bg_mask is not None else None
-
-    out_img = Image.new("RGB", (width, height), COLOR_WHITE)
-    out_px = out_img.load()
-
-    bw = bytearray([0xFF] * PLANE_BYTE_COUNT)
-    red = bytearray([0xFF] * PLANE_BYTE_COUNT)
-
-    for y in range(height):
-        row_byte_base = y * BYTES_PER_ROW_PLANE
-        for x in range(width):
-            r, g, b = src[x, y]
-            on_dark_bg = mask_px is not None and mask_px[x, y] > 127
-
-            if on_dark_bg:
-                # On black/red pill backgrounds, preserve thin white strokes aggressively.
-                is_white = min(r, g, b) >= 92
-                is_red = (not is_white) and (r >= 130 and g < 120 and b < 120)
-            else:
-                # On white card/footer backgrounds, preserve thin dark and red strokes.
-                is_red = r >= 130 and g < 155 and b < 155 and (r - max(g, b)) >= 35
-                luma = (299 * r + 587 * g + 114 * b) // 1000
-                is_white = (not is_red) and luma >= 175
-
-            byte_index = row_byte_base + (x >> 3)
-            bit_mask = 1 << (7 - (x & 7))
-
-            if is_red:
-                out_px[x, y] = COLOR_RED
-                bw[byte_index] &= ~bit_mask
-                red[byte_index] &= ~bit_mask
-            elif is_white:
-                out_px[x, y] = COLOR_WHITE
-                bw[byte_index] |= bit_mask
-                red[byte_index] |= bit_mask
-            else:
-                out_px[x, y] = COLOR_BLACK
-                bw[byte_index] &= ~bit_mask
-                red[byte_index] |= bit_mask
-
-    return out_img, bytes(bw), bytes(red)
-
-
-class EpdRenderer:
+class QuotaRenderer:
     """Renders a DashboardSnapshot to quantized 400x300 BWR bitmaps and PNG bytes."""
 
     def __init__(self) -> None:
-        self._fonts = _FontBook()
+        self._fonts = FontBook()
 
     def render(self, snapshot: DashboardSnapshot) -> RenderedEpdImage:
         canvas = Image.new("RGB", (EPD_WIDTH, EPD_HEIGHT), COLOR_WHITE)
@@ -230,14 +48,12 @@ class EpdRenderer:
         self._draw_footer(draw, snapshot)
 
         quantized, bw_bytes, red_bytes = quantize_and_pack_bwr(canvas, dark_bg_mask=dark_bg_mask)
-        buf = io.BytesIO()
-        quantized.save(buf, format="PNG")
         return RenderedEpdImage(
             width=EPD_WIDTH,
             height=EPD_HEIGHT,
             bw_bytes=bw_bytes,
             red_bytes=red_bytes,
-            png_bytes=buf.getvalue(),
+            png_bytes=image_to_png_bytes(quantized),
         )
 
     def _text_width(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> float:
@@ -337,7 +153,6 @@ class EpdRenderer:
                 outline=COLOR_BLACK,
                 width=2,
             )
-            # Re-trace crisp 1.5px feel: Pillow width=2 is clean; let's check visual weight
             # Pill badge (AGY black / GPT red)
             badge_x = card_x + 9
             badge_y = card_y + 7
@@ -423,3 +238,43 @@ class EpdRenderer:
             right_label = f"{right_label} · {snapshot.rssi}dBm"
         right_font = self._fonts.get(11, bold=True)
         draw.text((EPD_WIDTH - 8, 286), right_label, font=right_font, fill=COLOR_RED, anchor="rm")
+
+
+def prepare_quota_page(ctx: PageContext) -> PageContext:
+    """Fetch AI quota sections before BLE scanning so GATT connection stays short."""
+    sections = fetch_all_sections(
+        agy_flag=ctx.agy_bin,
+        codex_flag=ctx.codex_bin,
+        timeout_seconds=ctx.timeout_seconds,
+    )
+    return replace(ctx, prefetched=sections)
+
+
+def render_quota_page(ctx: PageContext) -> RenderedEpdImage:
+    """Render the live Antigravity + Codex quota dashboard."""
+    sections = ctx.prefetched
+    if sections is None:
+        sections = fetch_all_sections(
+            agy_flag=ctx.agy_bin,
+            codex_flag=ctx.codex_bin,
+            timeout_seconds=ctx.timeout_seconds,
+        )
+    snapshot = DashboardSnapshot(
+        generated_at=ctx.now,
+        sections=sections,  # type: ignore[arg-type]
+        battery=ctx.battery,
+        device_name=ctx.device_name,
+        rssi=ctx.rssi,
+    )
+    return QuotaRenderer().render(snapshot)
+
+
+register_page(
+    PageDefinition(
+        name="quota",
+        aliases=("ai-quota",),
+        description="Antigravity + Codex live AI quota dashboard",
+        render_fn=render_quota_page,
+        prepare_fn=prepare_quota_page,
+    )
+)

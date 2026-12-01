@@ -1,4 +1,4 @@
-"""epd-ai-quota: Render Antigravity + Codex quotas to a 400x300 BWR EPD-nRF5 display."""
+"""epd-ai-quota: Multi-page 400x300 BWR EPD-nRF5 display hub."""
 
 from .models import (
     BadgeStyle,
@@ -6,11 +6,17 @@ from .models import (
     BatteryReading,
     CliOptions,
     DashboardSnapshot,
+    DisplayTarget,
+    DynamicPageTarget,
     EpdProtocol,
+    FirmwareDisplayMode,
+    FirmwareModeTarget,
+    ImageFit,
     ImagePlane,
     QuotaRow,
     QuotaSection,
     RenderedEpdImage,
+    StaticImageTarget,
     UploadPhase,
 )
 
@@ -20,10 +26,16 @@ __all__ = [
     "BatteryReading",
     "CliOptions",
     "DashboardSnapshot",
+    "DisplayTarget",
+    "DynamicPageTarget",
     "EpdProtocol",
+    "FirmwareDisplayMode",
+    "FirmwareModeTarget",
+    "ImageFit",
     "ImagePlane",
     "QuotaRow",
     "QuotaSection",
     "RenderedEpdImage",
+    "StaticImageTarget",
     "UploadPhase",
 ]

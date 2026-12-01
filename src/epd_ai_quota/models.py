@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import Enum, IntEnum
 
 
 class ImagePlane(str, Enum):
@@ -178,14 +178,59 @@ class RenderedEpdImage:
     png_bytes: bytes
 
 
+class FirmwareDisplayMode(IntEnum):
+    """EPD-nRF5 built-in display modes sent with 0x20 SET_TIME."""
+
+    PICTURE = 0
+    CALENDAR = 1
+    CLOCK = 2
+
+
+class ImageFit(str, Enum):
+    """Resize and crop mode for static images on 400x300 EPD."""
+
+    COVER = "cover"
+    CONTAIN = "contain"
+
+
+@dataclass(frozen=True)
+class DynamicPageTarget:
+    """Render a registered dynamic page from PageContext."""
+
+    page_name: str = "quota"
+    battery: BatteryReading | None = None
+    agy_bin: str | None = None
+    codex_bin: str | None = None
+
+
+@dataclass(frozen=True)
+class StaticImageTarget:
+    """Render a local image file to 400x300 BWR."""
+
+    image_path: str
+    dither: bool = True
+    fit: ImageFit = ImageFit.COVER
+    contrast: float = 1.1
+
+
+@dataclass(frozen=True)
+class FirmwareModeTarget:
+    """Switch EPD-nRF5 firmware to a built-in display mode via 0x20 SET_TIME."""
+
+    mode: FirmwareDisplayMode
+
+
+DisplayTarget = DynamicPageTarget | StaticImageTarget | FirmwareModeTarget
+
+
 @dataclass(frozen=True)
 class CliOptions:
     """Validated CLI configuration."""
 
+    target: DisplayTarget = field(default_factory=DynamicPageTarget)
     device_name: str = "NRF_EPD_7836"
     preview_path: str | None = None
     preview_only: bool = False
-    battery: BatteryReading | None = None
-    agy_bin: str | None = None
-    codex_bin: str | None = None
+    config_path: str | None = None
     timeout_seconds: int = 30
+    list_pages: bool = False
