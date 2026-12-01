@@ -250,6 +250,26 @@ def prepare_quota_page(ctx: PageContext) -> PageContext:
     return replace(ctx, prefetched=sections)
 
 
+def quota_fingerprint(ctx: PageContext) -> list[dict[str, object]]:
+    """Extract comparable section/row percentages for change-triggered refresh."""
+    sections = ctx.prefetched
+    if sections is None:
+        sections = fetch_all_sections(
+            agy_flag=ctx.agy_bin,
+            codex_flag=ctx.codex_bin,
+            timeout_seconds=ctx.timeout_seconds,
+        )
+    return [
+        {
+            "title": section.title,
+            "label": row.label,
+            "remaining_percent": row.remaining_percent,
+        }
+        for section in sections  # type: ignore[attr-defined]
+        for row in section.rows
+    ]
+
+
 def render_quota_page(ctx: PageContext) -> RenderedEpdImage:
     """Render the live Antigravity + Codex quota dashboard."""
     sections = ctx.prefetched
@@ -276,5 +296,6 @@ register_page(
         description="Antigravity + Codex live AI quota dashboard",
         render_fn=render_quota_page,
         prepare_fn=prepare_quota_page,
+        fingerprint_fn=quota_fingerprint,
     )
 )

@@ -224,6 +224,40 @@ DisplayTarget = DynamicPageTarget | StaticImageTarget | FirmwareModeTarget
 
 
 @dataclass(frozen=True)
+class RefreshPolicy:
+    """Thresholds controlling change-triggered BLE screen refreshes."""
+
+    min_delta_pct: int = 3
+    max_stale_seconds: int = 3600
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_delta_pct, bool) or self.min_delta_pct < 0:
+            raise ValueError("min_delta_pct must be a non-negative integer")
+        if isinstance(self.max_stale_seconds, bool) or self.max_stale_seconds < 0:
+            raise ValueError("max_stale_seconds must be a non-negative integer")
+
+
+@dataclass(frozen=True)
+class RefreshDecision:
+    """Result of evaluating whether the physical EPD screen should be refreshed."""
+
+    should_refresh: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class RefreshState:
+    """Persisted last-known state of what is currently displayed on an EPD device."""
+
+    device: str
+    target: str
+    updated_at: float
+    date_key: str
+    items: list[dict[str, object]] = field(default_factory=list)
+    content_hash: str | None = None
+
+
+@dataclass(frozen=True)
 class CliOptions:
     """Validated CLI configuration."""
 
@@ -234,3 +268,7 @@ class CliOptions:
     config_path: str | None = None
     timeout_seconds: int = 30
     list_pages: bool = False
+    if_changed: bool = False
+    force: bool = False
+    refresh_policy: RefreshPolicy = field(default_factory=RefreshPolicy)
+    state_file: str | None = None

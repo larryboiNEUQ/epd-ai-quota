@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from epd_ai_quota.ble import build_set_time_packet, build_write_image_packets, parse_init_notification
+from epd_ai_quota.ble import BleUploadError, build_set_time_packet, build_write_image_packets, parse_init_notification
 from epd_ai_quota.cli import main, parse_args
 from epd_ai_quota.config import ConfigError, load_config
 from epd_ai_quota.fetcher import (
@@ -34,10 +34,19 @@ from epd_ai_quota.models import (
     ImageFit,
     QuotaRow,
     QuotaSection,
+    RefreshPolicy,
+    RefreshState,
     StaticImageTarget,
 )
 from epd_ai_quota.pages import list_pages, resolve_page
 from epd_ai_quota.pages.quota import QuotaRenderer
+from epd_ai_quota.state import (
+    default_state_path,
+    evaluate_hash_refresh,
+    evaluate_quota_refresh,
+    load_refresh_state,
+    save_refresh_state,
+)
 
 
 def test_lunar_date_conversion() -> None:
@@ -420,5 +429,363 @@ def test_cli_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert opts.preview_only is True
     assert opts.preview_path == "preview.png"
     assert opts.timeout_seconds == 30
+    assert opts.if_changed is False
+    assert opts.force is False
+    assert opts.refresh_policy == RefreshPolicy(min_delta_pct=3, max_stale_seconds=3600)
+    assert opts.state_file is None
     assert isinstance(opts.target, DynamicPageTarget)
     assert opts.target.page_name == "quota"
+
+
+def test_state_persistence_and_default_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    resolved = default_state_path("NRF/EPD: 7836")
+    assert resolved == tmp_path / ".cache" / "epd-ai-quota" / "NRF_EPD_7836.json"
+
+    assert load_refresh_state(resolved) is None
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    resolved.write_text("{not valid json", encoding="utf-8")
+    assert load_refresh_state(resolved) is None
+
+    resolved.write_text(json.dumps({"device": "NRF_EPD_7836", "target": "page:quota"}), encoding="utf-8")
+    assert load_refresh_state(resolved) is None
+
+    state = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:quota",
+        updated_at=1796128200.0,
+        date_key="2026-12-01",
+        items=[{"title": "Gemini Models", "label": "5小时", "remaining_percent": 91}],
+        content_hash=None,
+    )
+    save_refresh_state(resolved, state)
+
+    leftover_tmps = list(resolved.parent.glob("*.tmp"))
+    assert leftover_tmps == []
+    loaded = load_refresh_state(resolved)
+    assert loaded == state
+
+
+def test_evaluate_quota_refresh_rules() -> None:
+    tz = timezone(timedelta(hours=8))
+    base_now = datetime(2026, 12, 1, 14, 0, 0, tzinfo=tz)
+    policy = RefreshPolicy(min_delta_pct=3, max_stale_seconds=3600)
+    base_items: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 80},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 31},
+    ]
+
+    # Initial run
+    assert evaluate_quota_refresh(None, base_items, base_now, policy).reason == "initial"
+    assert evaluate_quota_refresh(None, base_items, base_now, policy).should_refresh is True
+
+    prev = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:quota",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=base_items,
+    )
+
+    # Small drop (< 3%) same day within max-age -> skips
+    ten_min_later = base_now + timedelta(minutes=10)
+    small_drop: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 78},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 31},
+    ]
+    decision_skip = evaluate_quota_refresh(prev, small_drop, ten_min_later, policy)
+    assert decision_skip.should_refresh is False
+    assert decision_skip.reason == "unchanged"
+
+    # Drop >= 3% -> refreshes ("delta")
+    big_drop: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 77},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 31},
+    ]
+    decision_delta = evaluate_quota_refresh(prev, big_drop, ten_min_later, policy)
+    assert decision_delta.should_refresh is True
+    assert decision_delta.reason == "delta"
+
+    # Quota increase (reset, e.g. 40% -> 100%) -> refreshes ("quota-reset")
+    prev_low = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:quota",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=[{"title": "Gemini Models", "label": "5小时", "remaining_percent": 40}],
+    )
+    reset_items: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 100},
+    ]
+    decision_reset = evaluate_quota_refresh(prev_low, reset_items, ten_min_later, policy)
+    assert decision_reset.should_refresh is True
+    assert decision_reset.reason == "quota-reset"
+
+    # Crossing 30% low threshold (31% -> 29%, delta 2% < 3%) -> refreshes ("threshold-crossed")
+    cross_items: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 80},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 29},
+    ]
+    decision_cross = evaluate_quota_refresh(prev, cross_items, ten_min_later, policy)
+    assert decision_cross.should_refresh is True
+    assert decision_cross.reason == "threshold-crossed"
+
+    # Day rollover -> refreshes ("new-day")
+    next_day = base_now + timedelta(days=1)
+    decision_day = evaluate_quota_refresh(prev, base_items, next_day, policy)
+    assert decision_day.should_refresh is True
+    assert decision_day.reason == "new-day"
+
+    # max_stale_seconds elapsed -> refreshes ("max-age")
+    stale_time = base_now + timedelta(seconds=3600)
+    decision_age = evaluate_quota_refresh(prev, base_items, stale_time, policy)
+    assert decision_age.should_refresh is True
+    assert decision_age.reason == "max-age"
+
+    # max_stale_seconds == 0 disables max-age heartbeat
+    no_age_policy = RefreshPolicy(min_delta_pct=3, max_stale_seconds=0)
+    assert evaluate_quota_refresh(prev, base_items, stale_time, no_age_policy).should_refresh is False
+
+    # Structure change -> refreshes ("structure-changed")
+    renamed_items: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 80},
+    ]
+    decision_struct = evaluate_quota_refresh(prev, renamed_items, ten_min_later, policy)
+    assert decision_struct.should_refresh is True
+    assert decision_struct.reason == "structure-changed"
+
+    # Target switch (firmware:calendar -> page:quota) -> refreshes ("target-changed")
+    prev_fw = RefreshState(
+        device="NRF_EPD_7836",
+        target="firmware:calendar",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+    )
+    decision_target = evaluate_quota_refresh(prev_fw, base_items, ten_min_later, policy)
+    assert decision_target.should_refresh is True
+    assert decision_target.reason == "target-changed"
+
+
+def test_evaluate_hash_refresh_for_static_images() -> None:
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 1, 14, 0, 0, tzinfo=tz)
+    policy = RefreshPolicy(min_delta_pct=3, max_stale_seconds=60)
+
+    assert evaluate_hash_refresh(None, "abc123", now, policy) == evaluate_hash_refresh(None, "abc123", now, policy)
+    assert evaluate_hash_refresh(None, "abc123", now, policy).reason == "initial"
+
+    prev = RefreshState(
+        device="NRF_EPD_7836",
+        target="image",
+        updated_at=(now - timedelta(days=5)).timestamp(),
+        date_key="2026-11-26",
+        content_hash="abc123",
+    )
+    # Static wallpaper should not re-flash due to age or day rollover when hash matches
+    same = evaluate_hash_refresh(prev, "abc123", now, policy)
+    assert same.should_refresh is False
+    assert same.reason == "unchanged"
+
+    changed = evaluate_hash_refresh(prev, "def456", now, policy)
+    assert changed.should_refresh is True
+    assert changed.reason == "content-changed"
+
+    prev_quota = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:quota",
+        updated_at=now.timestamp(),
+        date_key=now.date().isoformat(),
+    )
+    switched = evaluate_hash_refresh(prev_quota, "abc123", now, policy)
+    assert switched.should_refresh is True
+    assert switched.reason == "target-changed"
+
+
+def test_config_and_cli_refresh_policy_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    cfg_file = tmp_path / "refresh.toml"
+    cfg_file.write_text(
+        "\n".join([
+            "if_changed = true",
+            "min_delta = 5",
+            "max_age = 0",
+        ]),
+        encoding="utf-8",
+    )
+    opts = parse_args(["--config", str(cfg_file)])
+    assert opts.if_changed is True
+    assert opts.refresh_policy == RefreshPolicy(min_delta_pct=5, max_stale_seconds=0)
+
+    override = parse_args([
+        "--config", str(cfg_file),
+        "--no-if-changed",
+        "--force",
+        "--min-delta", "2",
+        "--max-age", "900",
+        "--state-file", str(tmp_path / "custom.json"),
+    ])
+    assert override.if_changed is False
+    assert override.force is True
+    assert override.refresh_policy == RefreshPolicy(min_delta_pct=2, max_stale_seconds=900)
+    assert override.state_file == str(tmp_path / "custom.json")
+
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text("min_delta = true\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="min_delta"):
+        load_config(bad_cfg)
+
+    bad_cfg2 = tmp_path / "bad2.toml"
+    bad_cfg2.write_text('if_changed = "yes"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="if_changed"):
+        load_config(bad_cfg2)
+
+
+def test_cli_if_changed_end_to_end_quota_and_ble_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_file = tmp_path / "device-state.json"
+    preview_file = tmp_path / "preview.png"
+
+    current_pct = {"gemini": 90}
+
+    def fake_fetch_all_sections(**kwargs: object) -> tuple[QuotaSection, ...]:
+        del kwargs
+        return (
+            QuotaSection(
+                title="Gemini Models",
+                badge="AGY",
+                badge_style=BadgeStyle.BLACK,
+                rows=(
+                    QuotaRow(label="5小时", remaining_percent=current_pct["gemini"], reset_text="1h后"),
+                ),
+            ),
+        )
+
+    ble_calls: list[str] = []
+    ble_should_fail = {"fail": False}
+
+    async def fake_upload_image_over_ble(
+        *,
+        device_name: str,
+        image_provider: object,
+        timeout_seconds: int = 30,
+    ) -> None:
+        del timeout_seconds
+        ble_calls.append(device_name)
+        if ble_should_fail["fail"]:
+            raise BleUploadError("device not found")
+        provider = image_provider  # type: ignore[assignment]
+        rendered = provider(-55, BatteryReading.from_percent(92))
+        assert len(rendered.bw_bytes) == 15_000
+
+    async def fake_set_firmware_mode_over_ble(
+        *,
+        device_name: str,
+        mode: FirmwareDisplayMode,
+        timeout_seconds: int = 30,
+    ) -> None:
+        del timeout_seconds
+        ble_calls.append(f"{device_name}:fw:{mode.name.lower()}")
+
+    monkeypatch.setattr("epd_ai_quota.pages.quota.fetch_all_sections", fake_fetch_all_sections)
+    monkeypatch.setattr("epd_ai_quota.cli.upload_image_over_ble", fake_upload_image_over_ble)
+    monkeypatch.setattr("epd_ai_quota.cli.set_firmware_mode_over_ble", fake_set_firmware_mode_over_ble)
+
+    # 1. --preview-only --if-changed must NOT call BLE or create state file
+    assert main(["--page", "quota", "--if-changed", "--preview-only", "--preview", str(preview_file), "--state-file", str(state_file)]) == 0
+    assert ble_calls == []
+    assert not state_file.exists()
+    assert preview_file.is_file()
+
+    # 2. Failed BLE upload must NOT write state file
+    ble_should_fail["fail"] = True
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 1
+    assert len(ble_calls) == 1
+    assert not state_file.exists()
+
+    # 3. Successful initial --if-changed upload saves state file
+    ble_should_fail["fail"] = False
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 2
+    saved = load_refresh_state(state_file)
+    assert saved is not None
+    assert saved.target == "page:quota"
+    assert saved.items[0]["remaining_percent"] == 90
+
+    # 4. Small drop (90 -> 88, delta=2 < 3) skips BLE completely
+    current_pct["gemini"] = 88
+    capsys.readouterr()
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    out = capsys.readouterr().out
+    assert "Skipped BLE refresh" in out
+    assert len(ble_calls) == 2  # unchanged!
+
+    # 5. Failed BLE upload when change occurs preserves prior state file
+    current_pct["gemini"] = 80
+    ble_should_fail["fail"] = True
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 1
+    assert len(ble_calls) == 3
+    preserved = load_refresh_state(state_file)
+    assert preserved is not None
+    assert preserved.items[0]["remaining_percent"] == 90
+
+    # 6. Successful upload updates state file to new percentage
+    ble_should_fail["fail"] = False
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 4
+    updated = load_refresh_state(state_file)
+    assert updated is not None
+    assert updated.items[0]["remaining_percent"] == 80
+
+    # 7. --force overrides --if-changed even when unchanged
+    assert main(["--page", "quota", "--if-changed", "--force", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 5
+
+    # 8. Switching to firmware calendar writes target="firmware:calendar", so next --page quota --if-changed refreshes
+    assert main(["--firmware-mode", "calendar", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 6
+    fw_state = load_refresh_state(state_file)
+    assert fw_state is not None
+    assert fw_state.target == "firmware:calendar"
+
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 7
+    restored = load_refresh_state(state_file)
+    assert restored is not None
+    assert restored.target == "page:quota"
+
+
+def test_cli_if_changed_static_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    state_file = tmp_path / "img-state.json"
+    img_path = tmp_path / "wall.png"
+    Image.new("RGB", (400, 300), COLOR_WHITE).save(img_path, format="PNG")
+
+    ble_calls: list[str] = []
+
+    async def fake_upload_image_over_ble(
+        *,
+        device_name: str,
+        image_provider: object,
+        timeout_seconds: int = 30,
+    ) -> None:
+        ble_calls.append(device_name)
+        provider = image_provider  # type: ignore[assignment]
+        provider(None, None)
+
+    monkeypatch.setattr("epd_ai_quota.cli.upload_image_over_ble", fake_upload_image_over_ble)
+
+    assert main(["--image", str(img_path), "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 1
+
+    capsys.readouterr()
+    assert main(["--image", str(img_path), "--if-changed", "--state-file", str(state_file)]) == 0
+    assert "Skipped BLE refresh" in capsys.readouterr().out
+    assert len(ble_calls) == 1
+
+    # Modify image pixels -> content hash changes -> refreshes
+    Image.new("RGB", (400, 300), COLOR_BLACK).save(img_path, format="PNG")
+    assert main(["--image", str(img_path), "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 2

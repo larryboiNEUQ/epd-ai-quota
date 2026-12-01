@@ -9,7 +9,17 @@ from pathlib import Path
 from .models import BatteryReading
 
 DEFAULT_CONFIG_REL = Path(".config") / "epd-ai-quota" / "config.toml"
-_SUPPORTED_KEYS = frozenset({"device", "default_page", "timeout", "agy_bin", "codex_bin", "battery"})
+_SUPPORTED_KEYS = frozenset({
+    "device",
+    "default_page",
+    "timeout",
+    "agy_bin",
+    "codex_bin",
+    "battery",
+    "if_changed",
+    "min_delta",
+    "max_age",
+})
 
 
 class ConfigError(RuntimeError):
@@ -26,6 +36,9 @@ class AppConfig:
     agy_bin: str | None = None
     codex_bin: str | None = None
     battery: BatteryReading | None = None
+    if_changed: bool | None = None
+    min_delta: int | None = None
+    max_age: int | None = None
 
 
 def default_config_path() -> Path:
@@ -41,6 +54,25 @@ def _optional_str(data: dict[str, object], key: str, path: Path) -> str | None:
         raise ConfigError(f"{path}: '{key}' must be a string")
     trimmed = value.strip()
     return trimmed or None
+
+
+def _optional_bool(data: dict[str, object], key: str, path: Path) -> bool | None:
+    if key not in data:
+        return None
+    value = data[key]
+    if not isinstance(value, bool):
+        raise ConfigError(f"{path}: '{key}' must be a boolean")
+    return value
+
+
+def _optional_int(data: dict[str, object], key: str, path: Path, *, min_value: int) -> int | None:
+    if key not in data:
+        return None
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        kind = "a positive integer" if min_value == 1 else f"an integer >= {min_value}"
+        raise ConfigError(f"{path}: '{key}' must be {kind}")
+    return value
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
@@ -64,12 +96,10 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     if unknown:
         raise ConfigError(f"{resolved}: unknown config key(s): {', '.join(unknown)}")
 
-    timeout: int | None = None
-    if "timeout" in data:
-        raw_timeout = data["timeout"]
-        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
-            raise ConfigError(f"{resolved}: 'timeout' must be a positive integer")
-        timeout = raw_timeout
+    timeout = _optional_int(data, "timeout", resolved, min_value=1)
+    if_changed = _optional_bool(data, "if_changed", resolved)
+    min_delta = _optional_int(data, "min_delta", resolved, min_value=0)
+    max_age = _optional_int(data, "max_age", resolved, min_value=0)
 
     battery: BatteryReading | None = None
     battery_str = _optional_str(data, "battery", resolved)
@@ -83,4 +113,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         agy_bin=_optional_str(data, "agy_bin", resolved),
         codex_bin=_optional_str(data, "codex_bin", resolved),
         battery=battery,
+        if_changed=if_changed,
+        min_delta=min_delta,
+        max_age=max_age,
     )

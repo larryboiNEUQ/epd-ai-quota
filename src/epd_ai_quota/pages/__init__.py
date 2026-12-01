@@ -25,6 +25,7 @@ class PageContext:
 
 PageRenderFn = Callable[[PageContext], RenderedEpdImage]
 PagePrepareFn = Callable[[PageContext], PageContext]
+PageFingerprintFn = Callable[[PageContext], list[dict[str, object]]]
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class PageDefinition:
     description: str
     render_fn: PageRenderFn
     prepare_fn: PagePrepareFn | None = None
+    fingerprint_fn: PageFingerprintFn | None = None
 
 
 PAGE_REGISTRY: dict[str, PageDefinition] = {}

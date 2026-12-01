@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -21,14 +22,25 @@ from .models import (
     FirmwareDisplayMode,
     FirmwareModeTarget,
     ImageFit,
+    RefreshPolicy,
+    RefreshState,
     RenderedEpdImage,
     StaticImageTarget,
 )
 from .pages import PageContext, list_pages, resolve_page
+from .state import (
+    default_state_path,
+    evaluate_hash_refresh,
+    evaluate_quota_refresh,
+    load_refresh_state,
+    save_refresh_state,
+)
 
 DEFAULT_DEVICE_NAME = "NRF_EPD_7836"
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_PAGE_NAME = "quota"
+DEFAULT_MIN_DELTA_PCT = 3
+DEFAULT_MAX_AGE_SECONDS = 3600
 
 
 def _positive_int(raw: str) -> int:
@@ -38,6 +50,16 @@ def _positive_int(raw: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
     if value <= 0:
         raise argparse.ArgumentTypeError("value must be a positive integer")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("value must be a non-negative integer")
     return value
 
 
@@ -93,6 +115,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--codex-bin", default=None, help="Explicit path to codex binary (or CODEX_BIN env)")
     parser.add_argument("--config", dest="config_path", default=None, help="Path to TOML config (default: ~/.config/epd-ai-quota/config.toml)")
     parser.add_argument("--timeout", type=_positive_int, default=None, help=f"Subprocess & BLE timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS})")
+    parser.add_argument(
+        "--if-changed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Only connect BLE and refresh EPD when screen content changed meaningfully",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Always refresh EPD even when --if-changed is enabled",
+    )
+    parser.add_argument(
+        "--min-delta",
+        type=_non_negative_int,
+        default=None,
+        help=f"Minimum quota percentage change to trigger refresh with --if-changed (default: {DEFAULT_MIN_DELTA_PCT})",
+    )
+    parser.add_argument(
+        "--max-age",
+        type=_non_negative_int,
+        default=None,
+        help=f"Max seconds before forcing quota heartbeat refresh with --if-changed; 0 disables (default: {DEFAULT_MAX_AGE_SECONDS})",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=None,
+        help="Override persisted screen state JSON path (default: ~/.cache/epd-ai-quota/<device>.json)",
+    )
     return parser
 
 
@@ -124,6 +174,23 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
     agy_bin = ns.agy_bin if ns.agy_bin is not None else cfg.agy_bin
     codex_bin = ns.codex_bin if ns.codex_bin is not None else cfg.codex_bin
     page_name = ns.page or cfg.default_page or DEFAULT_PAGE_NAME
+
+    if_changed = (
+        ns.if_changed
+        if ns.if_changed is not None
+        else (cfg.if_changed if cfg.if_changed is not None else False)
+    )
+    min_delta = (
+        ns.min_delta
+        if ns.min_delta is not None
+        else (cfg.min_delta if cfg.min_delta is not None else DEFAULT_MIN_DELTA_PCT)
+    )
+    max_age = (
+        ns.max_age
+        if ns.max_age is not None
+        else (cfg.max_age if cfg.max_age is not None else DEFAULT_MAX_AGE_SECONDS)
+    )
+    refresh_policy = RefreshPolicy(min_delta_pct=min_delta, max_stale_seconds=max_age)
 
     if ns.image is not None:
         target = StaticImageTarget(
@@ -159,6 +226,10 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         config_path=ns.config_path,
         timeout_seconds=timeout_seconds,
         list_pages=ns.list_pages,
+        if_changed=if_changed,
+        force=ns.force,
+        refresh_policy=refresh_policy,
+        state_file=ns.state_file,
     )
 
 
@@ -174,6 +245,16 @@ def _print_pages() -> None:
     for page in list_pages():
         alias_suffix = f" (aliases: {', '.join(page.aliases)})" if page.aliases else ""
         print(f"{page.name}{alias_suffix} - {page.description}")
+
+
+def _resolve_state_path(options: CliOptions) -> Path:
+    if options.state_file:
+        return Path(options.state_file).expanduser()
+    return default_state_path(options.device_name)
+
+
+def _rendered_hash(rendered: RenderedEpdImage) -> str:
+    return hashlib.sha256(rendered.bw_bytes + rendered.red_bytes).hexdigest()
 
 
 def _upload_rendered(
@@ -202,6 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     target = options.target
+    state_path = _resolve_state_path(options)
 
     if isinstance(target, FirmwareModeTarget):
         try:
@@ -215,7 +297,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         except BleUploadError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        print(f"Switched {options.device_name} to firmware mode '{target.mode.name.lower()}'.")
+        now = datetime.now().astimezone()
+        mode_name = target.mode.name.lower()
+        save_refresh_state(
+            state_path,
+            RefreshState(
+                device=options.device_name,
+                target=f"firmware:{mode_name}",
+                updated_at=now.timestamp(),
+                date_key=now.date().isoformat(),
+            ),
+        )
+        print(f"Switched {options.device_name} to firmware mode '{mode_name}'.")
         return 0
 
     if isinstance(target, StaticImageTarget):
@@ -236,13 +329,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Preview written to {out_path} ({len(rendered.bw_bytes)}B BW + {len(rendered.red_bytes)}B Red)")
             return 0
 
+        now = datetime.now().astimezone()
+        target_key = "image"
+        content_hash = _rendered_hash(rendered)
+        if options.if_changed and not options.force:
+            prev = load_refresh_state(state_path)
+            decision = evaluate_hash_refresh(
+                prev,
+                content_hash,
+                now,
+                options.refresh_policy,
+                target=target_key,
+            )
+            if not decision.should_refresh:
+                print(f"Skipped BLE refresh ({target_key} unchanged, reason: {decision.reason}).")
+                return 0
+
         def _provide_static(_rssi: int | None, _ble_battery: BatteryReading | None) -> RenderedEpdImage:
             if options.preview_path:
                 out_path = write_preview_png(rendered.png_bytes, options.preview_path)
                 print(f"[preview] Saved {out_path}", file=sys.stderr)
             return rendered
 
-        return _upload_rendered(options, _provide_static)
+        status = _upload_rendered(options, _provide_static)
+        if status == 0:
+            save_now = datetime.now().astimezone()
+            save_refresh_state(
+                state_path,
+                RefreshState(
+                    device=options.device_name,
+                    target=target_key,
+                    updated_at=save_now.timestamp(),
+                    date_key=save_now.date().isoformat(),
+                    content_hash=content_hash,
+                ),
+            )
+        return status
 
     # DynamicPageTarget
     try:
@@ -268,6 +390,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Preview written to {out_path} ({len(rendered.bw_bytes)}B BW + {len(rendered.red_bytes)}B Red)")
         return 0
 
+    target_key = f"page:{page.name}"
+    items: list[dict[str, object]] = []
+    content_hash: str | None = None
+    if page.fingerprint_fn is not None:
+        items = page.fingerprint_fn(base_ctx)
+        if options.if_changed and not options.force:
+            prev = load_refresh_state(state_path)
+            decision = evaluate_quota_refresh(
+                prev,
+                items,
+                base_ctx.now,
+                options.refresh_policy,
+                target=target_key,
+            )
+            if not decision.should_refresh:
+                print(f"Skipped BLE refresh ({page.name} unchanged, reason: {decision.reason}).")
+                return 0
+    else:
+        content_hash = _rendered_hash(page.render_fn(base_ctx))
+        if options.if_changed and not options.force:
+            prev = load_refresh_state(state_path)
+            decision = evaluate_hash_refresh(
+                prev,
+                content_hash,
+                base_ctx.now,
+                options.refresh_policy,
+                target=target_key,
+            )
+            if not decision.should_refresh:
+                print(f"Skipped BLE refresh ({page.name} unchanged, reason: {decision.reason}).")
+                return 0
+
     def _provide_dynamic(rssi: int | None, ble_battery: BatteryReading | None) -> RenderedEpdImage:
         render_ctx = replace(
             base_ctx,
@@ -281,7 +435,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[preview] Saved {out_path}", file=sys.stderr)
         return rendered
 
-    return _upload_rendered(options, _provide_dynamic)
+    status = _upload_rendered(options, _provide_dynamic)
+    if status == 0:
+        save_now = datetime.now().astimezone()
+        save_refresh_state(
+            state_path,
+            RefreshState(
+                device=options.device_name,
+                target=target_key,
+                updated_at=save_now.timestamp(),
+                date_key=save_now.date().isoformat(),
+                items=items,
+                content_hash=content_hash,
+            ),
+        )
+    return status
 
 
 if __name__ == "__main__":
