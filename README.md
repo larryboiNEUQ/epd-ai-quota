@@ -107,16 +107,16 @@ max_age = 3600
 
 ## 定时自动刷新（变化才刷屏）
 
-默认每 **10 分钟** 轮询一次本地配额并启用 `--if-changed`：仅当发生首次运行、切换显示目标（如从固件日历切回配额页）、跨天、超过 `--max-age` 心跳（默认 1 小时）、配额重置上升、跨越 30% 低电量阈值或任一项变化 ≥ `--min-delta`（默认 3%）时，才唤醒蓝牙并刷新墨水屏；其余轮询直接本地跳过，省电且减少闪屏。静态图片仅在首次推送、切换目标或像素内容变化时刷新。
+默认每 **30 分钟** 轮询一次本地配额并启用 `--if-changed`：仅当发生首次运行、切换显示目标（如从固件日历切回配额页）、跨天、超过 `--max-age` 心跳（默认 1 小时）、配额重置上升、跨越 30% 低电量阈值或任一项变化 ≥ `--min-delta`（默认 3%）时，才唤醒蓝牙并刷新墨水屏；其余轮询直接本地跳过，省电且减少闪屏。静态图片仅在首次推送、切换目标或像素内容变化时刷新。
 
 ### macOS (`launchd`)
 
 1. 先在终端手动运行一次 `epd-screen --device NRF_EPD_7836`，在系统弹窗中允许蓝牙权限。
-2. 安装默认每 10 分钟（`600` 秒）轮询一次且带 `--if-changed` 的 LaunchAgent（支持 `--page` / `--image` / `--task-suffix` / `--no-if-changed`）：
+2. 安装默认每 30 分钟（`1800` 秒）轮询一次且带 `--if-changed` 的 LaunchAgent（支持 `--page` / `--image` / `--task-suffix` / `--no-if-changed`）：
 
    ```bash
    chmod +x scripts/install_launchd.sh
-   ./scripts/install_launchd.sh --device NRF_EPD_7836 --interval 600 --yes
+   ./scripts/install_launchd.sh --device NRF_EPD_7836 --interval 1800 --yes
    # 示例：为静态图片另建一个独立定时任务
    ./scripts/install_launchd.sh --device NRF_EPD_7836 --image ~/Pictures/desk.jpg --task-suffix photo --interval 3600 --yes
    ```
@@ -130,12 +130,12 @@ max_age = 3600
 
 ### Windows (`Task Scheduler`)
 
-在 PowerShell 中执行（默认每 10 分钟且启用 `--if-changed`，支持 `-Page` / `-Image` / `-TaskSuffix` / `-NoIfChanged`）：
+在 PowerShell 中执行（默认每 30 分钟且启用 `--if-changed`，支持 `-Page` / `-Image` / `-TaskSuffix` / `-NoIfChanged`）：
 
 ```powershell
-.\scripts\install_task_scheduler.ps1 -Device NRF_EPD_7836 -IntervalMinutes 10
+.\scripts\install_task_scheduler.ps1 -Device NRF_EPD_7836 -IntervalMinutes 30
 # 示例：指定页面或后缀
-.\scripts\install_task_scheduler.ps1 -Device NRF_EPD_7836 -Page quota -TaskSuffix quota -IntervalMinutes 10
+.\scripts\install_task_scheduler.ps1 -Device NRF_EPD_7836 -Page quota -TaskSuffix quota -IntervalMinutes 30
 # 卸载：
 .\scripts\install_task_scheduler.ps1 -Uninstall
 ```

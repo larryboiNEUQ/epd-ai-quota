@@ -6,7 +6,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASE_LABEL="com.epd.ai-quota"
 
 DEVICE="NRF_EPD_7836"
-INTERVAL="600"
+INTERVAL="1800"
 PAGE_OPT=""
 IMAGE_OPT=""
 TASK_SUFFIX=""

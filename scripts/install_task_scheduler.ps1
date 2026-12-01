@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Device = "NRF_EPD_7836",
-    [int]$IntervalMinutes = 10,
+    [int]$IntervalMinutes = 30,
     [string]$Page = "",
     [string]$Image = "",
     [string]$TaskSuffix = "",
