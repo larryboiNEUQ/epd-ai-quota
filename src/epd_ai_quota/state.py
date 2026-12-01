@@ -170,7 +170,7 @@ def evaluate_quota_refresh(
     except ValueError:
         return RefreshDecision(True, "structure-changed")
 
-    if any(curr_pct > prev_pct for prev_pct, curr_pct in pairs):
+    if any((curr_pct - prev_pct) >= policy.min_delta_pct or (curr_pct == 100 and prev_pct < 100) for prev_pct, curr_pct in pairs):
         return RefreshDecision(True, "quota-reset")
     if any((prev_pct <= low_threshold) != (curr_pct <= low_threshold) for prev_pct, curr_pct in pairs):
         return RefreshDecision(True, "threshold-crossed")

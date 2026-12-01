@@ -488,7 +488,7 @@ def test_evaluate_quota_refresh_rules() -> None:
         items=base_items,
     )
 
-    # Small drop (< 3%) same day within max-age -> skips
+    # Small drop or +1% rolling-window jitter (< 3%) same day within max-age -> skips
     ten_min_later = base_now + timedelta(minutes=10)
     small_drop: list[dict[str, object]] = [
         {"title": "Gemini Models", "label": "5小时", "remaining_percent": 78},
@@ -497,6 +497,14 @@ def test_evaluate_quota_refresh_rules() -> None:
     decision_skip = evaluate_quota_refresh(prev, small_drop, ten_min_later, policy)
     assert decision_skip.should_refresh is False
     assert decision_skip.reason == "unchanged"
+
+    small_jitter_up: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 81},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 31},
+    ]
+    decision_jitter = evaluate_quota_refresh(prev, small_jitter_up, ten_min_later, policy)
+    assert decision_jitter.should_refresh is False
+    assert decision_jitter.reason == "unchanged"
 
     # Drop >= 3% -> refreshes ("delta")
     big_drop: list[dict[str, object]] = [
