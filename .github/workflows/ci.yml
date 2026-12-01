@@ -38,17 +38,20 @@ jobs:
       - name: Run pytest
         run: pytest -v
 
-      - name: Verify CLI entrypoint
-        run: epd-quota --help
+      - name: Verify CLI entrypoints
+        run: |
+          epd-quota --help
+          epd-screen --help
+          epd-screen --list-pages
 
-      - name: Smoke test dashboard render
+      - name: Smoke test dashboard and static image render
         shell: bash
         run: |
           python - <<'EOF'
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
           from epd_ai_quota.models import BadgeStyle, BatteryReading, DashboardSnapshot, QuotaRow, QuotaSection
-          from epd_ai_quota.renderer import EpdRenderer
+          from epd_ai_quota.pages.quota import QuotaRenderer
 
           tz = timezone(timedelta(hours=8))
           snap = DashboardSnapshot(
@@ -62,10 +65,12 @@ jobs:
               device_name='NRF_EPD_7836',
               rssi=-58,
           )
-          rendered = EpdRenderer().render(snap)
+          rendered = QuotaRenderer().render(snap)
           assert len(rendered.bw_bytes) == 15000
           assert len(rendered.red_bytes) == 15000
           out = Path('smoke-preview.png')
           out.write_bytes(rendered.png_bytes)
           assert out.stat().st_size > 0
           EOF
+          epd-screen --image smoke-preview.png --preview-only --preview smoke-image.png
+          test -s smoke-image.png
