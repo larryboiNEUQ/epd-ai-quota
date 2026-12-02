@@ -6,10 +6,12 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
 import time
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,6 +21,14 @@ from PIL import Image
 from epd_ai_quota.ble import BleUploadError, build_set_time_packet, build_write_image_packets, parse_init_notification
 from epd_ai_quota.cli import main, parse_args
 from epd_ai_quota.config import ConfigError, load_config
+from epd_ai_quota.cursor import (
+    default_cursor_state_db_path,
+    fetch_cursor,
+    format_cents_as_dollars,
+    load_cursor_credentials,
+    parse_cursor_period_usage_json,
+    parse_cursor_teams_json,
+)
 from epd_ai_quota.fetcher import (
     DEFAULT_AGY_TIMEOUT_SECONDS,
     DEFAULT_CODEX_TIMEOUT_SECONDS,
@@ -26,6 +36,7 @@ from epd_ai_quota.fetcher import (
     fetch_all_sections,
     fetch_antigravity,
     fetch_codex,
+    fetch_work_sections,
     format_reset_date,
     parse_antigravity_usage_json,
     parse_codex_rate_limits_result,
@@ -50,8 +61,9 @@ from epd_ai_quota.models import (
     RefreshState,
     StaticImageTarget,
 )
-from epd_ai_quota.pages import list_pages, resolve_page
-from epd_ai_quota.pages.quota import QuotaRenderer, format_header_right_text
+from epd_ai_quota.pages import PageContext, list_pages, resolve_page
+from epd_ai_quota.pages.quota import QuotaRenderer, format_header_right_text, quota_fingerprint
+from epd_ai_quota.pages.work import render_work_page, work_fingerprint
 from epd_ai_quota.state import (
     default_state_path,
     evaluate_hash_refresh,
@@ -314,12 +326,16 @@ def test_renderer_long_lunar_date_with_battery(battery_raw: str) -> None:
 
 def test_page_registry_resolve_and_list() -> None:
     pages = list_pages()
-    assert [p.name for p in pages] == ["quota"]
+    assert [p.name for p in pages] == ["quota", "work"]
 
     quota_page = resolve_page("quota")
     alias_page = resolve_page("ai-quota")
     assert quota_page is alias_page
     assert resolve_page("QUOTA") is quota_page
+
+    work_page = resolve_page("work")
+    assert resolve_page("cursor") is work_page
+    assert resolve_page("work-quota") is work_page
 
     with pytest.raises(ValueError, match="Unknown page"):
         resolve_page("nonexistent-page")
@@ -1552,3 +1568,369 @@ def test_scheduled_refresh_runner_smoke_with_spaces_and_rotation(tmp_path: Path)
     assert rotated.is_file()
     assert rotated.stat().st_size > 1048576
     assert log_file.stat().st_size < 1048576
+
+
+def _write_cursor_state_db(
+    db_path: Path,
+    *,
+    token: str | None = "secret-bearer-token-xyz",
+    backend_url: str | None = "https://api2.cursor.sh",
+    cached_team: dict[str, object] | None = None,
+) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)")
+        if token is not None:
+            conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("cursorAuth/accessToken", token))
+        if backend_url is not None:
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                ("cursorAuth/storedServerBackendUrl", backend_url),
+            )
+        if cached_team is not None:
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                ("cursorAuth/cachedTeam", json.dumps(cached_team)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_parse_cursor_teams_and_period_usage() -> None:
+    assert format_cents_as_dollars(160000) == "$1,600"
+    assert format_cents_as_dollars(22692) == "$226.9"
+    assert format_cents_as_dollars(22600) == "$226"
+    assert format_cents_as_dollars(0) == "$0"
+
+    teams_json = json.dumps({
+        "teams": [
+            {"id": 10, "name": "Personal", "isEnterprise": False, "hasBilling": False, "isPersonalPlanTeam": True},
+            {"id": 42, "name": "Acme Corp", "isEnterprise": True, "hasBilling": True, "isPersonalPlanTeam": False},
+            {"id": 99, "name": "Secondary", "isEnterprise": True, "hasBilling": True, "isPersonalPlanTeam": False},
+        ]
+    })
+    assert parse_cursor_teams_json(teams_json) == (42, "Acme Corp")
+    assert parse_cursor_teams_json(teams_json, preferred_team_id=99) == (99, "Secondary")
+
+    with pytest.raises(QuotaFetchError) as exc_empty:
+        parse_cursor_teams_json('{"teams": []}')
+    assert exc_empty.value.reason == "invalid-payload"
+
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=tz)
+    cycle_end_ms = str(int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+    usage_json = json.dumps({
+        "billingCycleEnd": cycle_end_ms,
+        "spendLimitUsage": {
+            "overallLimit": 160000,
+            "overallUsed": 22692,
+            "overallRemaining": 137308,
+        },
+    })
+    section = parse_cursor_period_usage_json(usage_json, team_name="Acme Corp", now=now)
+    assert section.title == "Cursor (Acme Corp)"
+    assert section.badge == "CUR"
+    assert section.badge_style == BadgeStyle.BLACK
+    assert section.subtitle == "01-01重置"
+    assert len(section.rows) == 1
+    assert section.rows[0].label == "月额度"
+    assert section.rows[0].remaining_percent == 86
+    assert section.rows[0].reset_text == "已用$226.9 / $1,600"
+    assert section.rows[0].used_cents == 22692
+
+    # Omitted overallRemaining falls back to max(0, overallLimit - overallUsed)
+    derived_json = json.dumps({
+        "billingCycleEnd": int(cycle_end_ms),
+        "spendLimitUsage": {"overallLimit": 100000, "overallUsed": 25000},
+    })
+    derived_section = parse_cursor_period_usage_json(derived_json, team_name="Acme Corp", now=now)
+    assert derived_section.rows[0].remaining_percent == 75
+    assert derived_section.rows[0].reset_text == "已用$250 / $1,000"
+
+    with pytest.raises(QuotaFetchError):
+        parse_cursor_period_usage_json(
+            json.dumps({"spendLimitUsage": {"overallLimit": 0, "overallUsed": 0}}),
+            team_name="Acme Corp",
+            now=now,
+        )
+
+
+def test_load_cursor_credentials_and_http_error_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing_db = tmp_path / "missing.vscdb"
+    with pytest.raises(QuotaFetchError) as exc_missing:
+        load_cursor_credentials(missing_db)
+    assert exc_missing.value.reason == "missing-auth"
+
+    no_token_db = tmp_path / "no_token.vscdb"
+    _write_cursor_state_db(no_token_db, token=None)
+    with pytest.raises(QuotaFetchError) as exc_no_tok:
+        load_cursor_credentials(no_token_db)
+    assert exc_no_tok.value.reason == "missing-auth"
+
+    corrupt_db = tmp_path / "corrupt.vscdb"
+    corrupt_db.write_text("not sqlite", encoding="utf-8")
+    with pytest.raises(QuotaFetchError) as exc_corrupt:
+        load_cursor_credentials(corrupt_db)
+    assert exc_corrupt.value.reason == "launch-error"
+
+    secret_token = "cur_secret_token_never_leak_12345"
+    valid_db = tmp_path / "state.vscdb"
+    _write_cursor_state_db(
+        valid_db,
+        token=secret_token,
+        backend_url="https://api2.cursor.sh/",
+        cached_team={"teamId": 77, "name": "Vertiv"},
+    )
+    monkeypatch.setenv("CURSOR_STATE_DB", str(valid_db))
+    assert default_cursor_state_db_path() == valid_db
+    tok, backend, tid = load_cursor_credentials()
+    assert tok == secret_token
+    assert backend == "https://api2.cursor.sh"
+    assert tid == 77
+
+    # HTTP error containing echoed token must redact token and surface clean QuotaFetchError
+    def fake_urlopen(req: object, timeout: int = 30) -> object:
+        del req, timeout
+        raise urllib.error.HTTPError(
+            url="https://api2.cursor.sh/aiserver.v1.DashboardService/GetTeams",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(f"bad auth {secret_token}".encode("utf-8")),
+        )
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(QuotaFetchError) as exc_http:
+        fetch_cursor(timeout_seconds=10, db_path=valid_db)
+    assert exc_http.value.reason == "missing-auth"
+    assert secret_token not in str(exc_http.value)
+    assert "[REDACTED]" in str(exc_http.value)
+
+
+def test_fetch_work_sections_filters_claude_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agy_sections = [
+        QuotaSection(
+            title="Gemini Models",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=91, reset_text="1h后"),),
+        ),
+        QuotaSection(
+            title="Claude & GPT",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=40, reset_text="2h后"),),
+        ),
+    ]
+    cursor_section = QuotaSection(
+        title="Cursor (Vertiv)",
+        badge="CUR",
+        badge_style=BadgeStyle.BLACK,
+        subtitle="01-01重置",
+        rows=(QuotaRow(label="月额度", remaining_percent=86, reset_text="已用$226.9 / $1,600", used_cents=22692),),
+    )
+    codex_section = QuotaSection(
+        title="Codex (Plus)",
+        badge="GPT",
+        badge_style=BadgeStyle.RED,
+        rows=(QuotaRow(label="周配额", remaining_percent=83, reset_text="4d后"),),
+    )
+
+    monkeypatch.setattr("epd_ai_quota.fetcher.resolve_binary", lambda name, **_: f"/fake/{name}")
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", lambda *_, **__: list(agy_sections))
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_cursor", lambda **_: cursor_section)
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_codex", lambda *_, **__: codex_section)
+
+    complete = fetch_work_sections()
+    assert complete.status == FetchStatus.COMPLETE
+    assert [s.title for s in complete.sections] == ["Gemini Models", "Cursor (Vertiv)", "Codex (Plus)"]
+    assert all("Claude" not in s.title for s in complete.sections)
+
+    # Missing Gemini Models from AGY fails with invalid-payload
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", lambda *_, **__: [agy_sections[1]])
+    missing_gemini = fetch_work_sections()
+    assert missing_gemini.status == FetchStatus.PARTIAL
+    assert missing_gemini.failures[0].provider == "agy"
+    assert missing_gemini.failures[0].reason == "invalid-payload"
+
+    # Cursor failure fails closed (PARTIAL status)
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", lambda *_, **__: list(agy_sections))
+
+    def fail_cursor(**_: object) -> QuotaSection:
+        raise QuotaFetchError("Cursor token missing", reason="missing-auth")
+
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_cursor", fail_cursor)
+    partial = fetch_work_sections()
+    assert partial.status == FetchStatus.PARTIAL
+    assert [f.provider for f in partial.failures] == ["cursor"]
+
+
+def test_work_page_render_footer_and_fingerprint() -> None:
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 2, 14, 0, 0, tzinfo=tz)
+    sections = (
+        QuotaSection(
+            title="Gemini Models",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(
+                QuotaRow(label="5小时", remaining_percent=91, reset_text="1h31m后 (明天 00:05)"),
+                QuotaRow(label="周配额", remaining_percent=94, reset_text="6d15h后 (12-08 14:05)"),
+            ),
+        ),
+        QuotaSection(
+            title="Cursor (Vertiv)",
+            badge="CUR",
+            badge_style=BadgeStyle.BLACK,
+            subtitle="01-01重置",
+            rows=(
+                QuotaRow(
+                    label="月额度",
+                    remaining_percent=86,
+                    reset_text="已用$226.9 / $1,600",
+                    used_cents=22692,
+                ),
+            ),
+        ),
+        QuotaSection(
+            title="Codex (Plus)",
+            badge="GPT",
+            badge_style=BadgeStyle.RED,
+            rows=(QuotaRow(label="周配额", remaining_percent=83, reset_text="4d13h后 (12-06 12:27)"),),
+        ),
+    )
+
+    ctx = PageContext(now=now, device_name="NRF_EPD_7836", rssi=-58, prefetched=sections)
+    rendered = render_work_page(ctx)
+    assert rendered.width == 400
+    assert rendered.height == 300
+    assert rendered.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    img = Image.open(io.BytesIO(rendered.png_bytes)).convert("RGB")
+    colors = {color for _, color in img.getcolors(maxcolors=16)}
+    assert colors == {COLOR_BLACK, COLOR_WHITE, COLOR_RED}
+
+    # Verify footer_source actually drives rendered pixels (work footer != default quota footer)
+    quota_footer_rendered = QuotaRenderer().render(
+        DashboardSnapshot(generated_at=now, sections=sections, device_name="NRF_EPD_7836", rssi=-58)
+    )
+    assert rendered.bw_bytes != quota_footer_rendered.bw_bytes
+
+    # work_fingerprint includes used_cents; quota_fingerprint omits it when None
+    work_fp = work_fingerprint(ctx)
+    assert work_fp[2]["used_cents"] == 22692
+    assert "used_cents" not in work_fp[0]
+    quota_ctx = PageContext(now=now, prefetched=(sections[0], sections[2]))
+    assert all("used_cents" not in item for item in quota_fingerprint(quota_ctx))
+
+
+def test_dollar_spend_refresh_policy_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tz = timezone(timedelta(hours=8))
+    base_now = datetime(2026, 12, 2, 14, 0, 0, tzinfo=tz)
+    later = base_now + timedelta(minutes=15)
+    default_policy = RefreshPolicy()
+    assert default_policy == RefreshPolicy(min_delta_pct=3, max_stale_seconds=0, min_delta_cents=0)
+
+    prev_items: list[dict[str, object]] = [
+        {"title": "Gemini Models", "label": "5小时", "remaining_percent": 90},
+        {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 86, "used_cents": 22692},
+        {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 83},
+    ]
+    prev = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:work",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=prev_items,
+    )
+
+    # Default policy (min_delta_cents=0): +$10.50 (1% drop) skips, +$48 (3% drop) triggers "delta"
+    spend_10_50 = [
+        prev_items[0],
+        {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 85, "used_cents": 23742},
+        prev_items[2],
+    ]
+    d_default_skip = evaluate_quota_refresh(prev, spend_10_50, later, default_policy, target="page:work")
+    assert d_default_skip.should_refresh is False
+    assert d_default_skip.reason == "unchanged"
+
+    spend_48 = [
+        prev_items[0],
+        {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 83, "used_cents": 27492},
+        prev_items[2],
+    ]
+    d_default_pct = evaluate_quota_refresh(prev, spend_48, later, default_policy, target="page:work")
+    assert d_default_pct.should_refresh is True
+    assert d_default_pct.reason == "delta"
+
+    # Explicit dollar threshold ($10 = 1000 cents): +$5 skips, +$10.50 triggers "spend-delta"
+    dollar_policy = RefreshPolicy(min_delta_pct=3, max_stale_seconds=0, min_delta_cents=1000)
+    spend_5 = [
+        prev_items[0],
+        {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 86, "used_cents": 23192},
+        prev_items[2],
+    ]
+    d_skip = evaluate_quota_refresh(prev, spend_5, later, dollar_policy, target="page:work")
+    assert d_skip.should_refresh is False
+    assert d_skip.reason == "unchanged"
+
+    d_spend = evaluate_quota_refresh(prev, spend_10_50, later, dollar_policy, target="page:work")
+    assert d_spend.should_refresh is True
+    assert d_spend.reason == "spend-delta"
+
+    # Explicit $50 threshold skips +$10.50
+    high_dollar_policy = RefreshPolicy(min_delta_pct=3, max_stale_seconds=0, min_delta_cents=5000)
+    assert evaluate_quota_refresh(prev, spend_10_50, later, high_dollar_policy, target="page:work").should_refresh is False
+
+    # Billing cycle reset: used_cents drops (even if remaining_percent stays 100%) -> quota-reset
+    prev_full_pct = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:work",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=[{"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 100, "used_cents": 500}],
+    )
+    cycle_reset_items: list[dict[str, object]] = [
+        {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 100, "used_cents": 0},
+    ]
+    d_reset = evaluate_quota_refresh(prev_full_pct, cycle_reset_items, later, default_policy, target="page:work")
+    assert d_reset.should_refresh is True
+    assert d_reset.reason == "quota-reset"
+
+    # State round-trip preserves used_cents
+    state_file = tmp_path / "work-state.json"
+    save_refresh_state(state_file, prev)
+    loaded = load_refresh_state(state_file)
+    assert loaded is not None
+    assert loaded.items[1]["used_cents"] == 22692
+
+    # Config + CLI --min-delta-dollars defaults and precedence
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    default_opts = parse_args(["--page", "work"])
+    assert default_opts.refresh_policy.min_delta_cents == 0
+
+    cfg = tmp_path / "work.toml"
+    cfg.write_text('default_page = "work"\nmin_delta_dollars = 12.5\n', encoding="utf-8")
+    opts = parse_args(["--config", str(cfg)])
+    assert isinstance(opts.target, DynamicPageTarget)
+    assert opts.target.page_name == "work"
+    assert opts.refresh_policy.min_delta_cents == 1250
+
+    opts_override = parse_args(["--config", str(cfg), "--min-delta-dollars", "50"])
+    assert opts_override.refresh_policy.min_delta_cents == 5000
+
+    opts_disable = parse_args(["--config", str(cfg), "--min-delta-dollars", "0"])
+    assert opts_disable.refresh_policy.min_delta_cents == 0
+
+    bad_cfg = tmp_path / "bad_dollars.toml"
+    bad_cfg.write_text("min_delta_dollars = -1.0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="min_delta_dollars"):
+        load_config(bad_cfg)

@@ -14,24 +14,25 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from .models import BadgeStyle, ProviderFailure, QuotaFetchResult, QuotaRow, QuotaSection
+from .cursor import fetch_cursor
+from .models import (
+    BadgeStyle,
+    ProviderFailure,
+    QuotaFetchError,
+    QuotaFetchResult,
+    QuotaRow,
+    QuotaSection,
+)
 
 DEFAULT_AGY_TIMEOUT_SECONDS = 60
 DEFAULT_CODEX_TIMEOUT_SECONDS = 30
 _STDERR_TAIL_BYTES = 2048
-
-
-class QuotaFetchError(RuntimeError):
-    """Raised when a quota CLI binary is missing, fails, or returns invalid data."""
-
-    def __init__(self, message: str, *, reason: str = "provider-error") -> None:
-        super().__init__(message)
-        self.reason = reason
 
 
 def _is_windows() -> bool:
@@ -917,52 +918,31 @@ def fetch_codex(
                     pass
 
 
-def fetch_all_sections(
-    agy_flag: str | None = None,
-    codex_flag: str | None = None,
-    timeout_seconds: int | None = None,
+ProviderFetcher = Callable[[], list[QuotaSection]]
+
+
+def fetch_providers(
+    specs: Sequence[tuple[str, ProviderFetcher]],
 ) -> QuotaFetchResult:
-    """Fetch Antigravity and Codex quota sections concurrently with typed failure tracking."""
-    agy_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_AGY_TIMEOUT_SECONDS
-    codex_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_CODEX_TIMEOUT_SECONDS
+    """Run named provider fetchers concurrently and aggregate sections/failures in order."""
+    if not specs:
+        return QuotaFetchResult(sections=(), failures=())
 
-    def _run_agy() -> tuple[list[QuotaSection], ProviderFailure | None, float]:
+    def _run_one(
+        provider: str,
+        fn: ProviderFetcher,
+    ) -> tuple[str, list[QuotaSection], ProviderFailure | None, float]:
         t0 = time.monotonic()
         try:
-            bin_path = resolve_binary("agy", cli_flag=agy_flag, env_key="AGY_BIN")
-            if not bin_path:
-                raise QuotaFetchError(
-                    "agy binary not found (set AGY_BIN or pass --agy-bin)",
-                    reason="missing-binary",
-                )
-            return fetch_antigravity(bin_path, timeout_seconds=agy_timeout), None, time.monotonic() - t0
+            return provider, fn(), None, time.monotonic() - t0
         except QuotaFetchError as exc:
-            return [], ProviderFailure("agy", exc.reason, str(exc)), time.monotonic() - t0
+            return provider, [], ProviderFailure(provider, exc.reason, str(exc)), time.monotonic() - t0
         except Exception as exc:
-            return [], ProviderFailure("agy", "provider-error", str(exc)), time.monotonic() - t0
+            return provider, [], ProviderFailure(provider, "provider-error", str(exc)), time.monotonic() - t0
 
-    def _run_codex() -> tuple[list[QuotaSection], ProviderFailure | None, float]:
-        t0 = time.monotonic()
-        try:
-            bin_path = resolve_binary("codex", cli_flag=codex_flag, env_key="CODEX_BIN")
-            if not bin_path:
-                raise QuotaFetchError(
-                    "codex binary not found (set CODEX_BIN or pass --codex-bin)",
-                    reason="missing-binary",
-                )
-            return [fetch_codex(bin_path, timeout_seconds=codex_timeout)], None, time.monotonic() - t0
-        except QuotaFetchError as exc:
-            return [], ProviderFailure("codex", exc.reason, str(exc)), time.monotonic() - t0
-        except Exception as exc:
-            return [], ProviderFailure("codex", "provider-error", str(exc)), time.monotonic() - t0
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        agy_future = pool.submit(_run_agy)
-        codex_future = pool.submit(_run_codex)
-        outcomes = [
-            ("agy", *agy_future.result()),
-            ("codex", *codex_future.result()),
-        ]
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        futures = [pool.submit(_run_one, provider, fn) for provider, fn in specs]
+        outcomes = [fut.result() for fut in futures]
 
     sections: list[QuotaSection] = []
     failures: list[ProviderFailure] = []
@@ -978,3 +958,70 @@ def fetch_all_sections(
             sections.extend(provider_sections)
 
     return QuotaFetchResult(sections=tuple(sections), failures=tuple(failures))
+
+
+def _fetch_agy_provider(
+    agy_flag: str | None,
+    timeout_seconds: int,
+    *,
+    gemini_only: bool = False,
+) -> list[QuotaSection]:
+    bin_path = resolve_binary("agy", cli_flag=agy_flag, env_key="AGY_BIN")
+    if not bin_path:
+        raise QuotaFetchError(
+            "agy binary not found (set AGY_BIN or pass --agy-bin)",
+            reason="missing-binary",
+        )
+    sections = fetch_antigravity(bin_path, timeout_seconds=timeout_seconds)
+    if not gemini_only:
+        return sections
+    gemini = [s for s in sections if s.title == "Gemini Models"]
+    if not gemini:
+        raise QuotaFetchError(
+            "agy /usage output missing 'Gemini Models' section",
+            reason="invalid-payload",
+        )
+    return gemini
+
+
+def _fetch_codex_provider(
+    codex_flag: str | None,
+    timeout_seconds: int,
+) -> list[QuotaSection]:
+    bin_path = resolve_binary("codex", cli_flag=codex_flag, env_key="CODEX_BIN")
+    if not bin_path:
+        raise QuotaFetchError(
+            "codex binary not found (set CODEX_BIN or pass --codex-bin)",
+            reason="missing-binary",
+        )
+    return [fetch_codex(bin_path, timeout_seconds=timeout_seconds)]
+
+
+def fetch_all_sections(
+    agy_flag: str | None = None,
+    codex_flag: str | None = None,
+    timeout_seconds: int | None = None,
+) -> QuotaFetchResult:
+    """Fetch Antigravity and Codex quota sections concurrently with typed failure tracking."""
+    agy_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_AGY_TIMEOUT_SECONDS
+    codex_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_CODEX_TIMEOUT_SECONDS
+    return fetch_providers([
+        ("agy", lambda: _fetch_agy_provider(agy_flag, agy_timeout)),
+        ("codex", lambda: _fetch_codex_provider(codex_flag, codex_timeout)),
+    ])
+
+
+def fetch_work_sections(
+    agy_flag: str | None = None,
+    codex_flag: str | None = None,
+    timeout_seconds: int | None = None,
+) -> QuotaFetchResult:
+    """Fetch Gemini Models (AGY), Cursor Enterprise, and Codex sections concurrently."""
+    agy_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_AGY_TIMEOUT_SECONDS
+    codex_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_CODEX_TIMEOUT_SECONDS
+    cursor_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_CODEX_TIMEOUT_SECONDS
+    return fetch_providers([
+        ("agy", lambda: _fetch_agy_provider(agy_flag, agy_timeout, gemini_only=True)),
+        ("cursor", lambda: [fetch_cursor(timeout_seconds=cursor_timeout)]),
+        ("codex", lambda: _fetch_codex_provider(codex_flag, codex_timeout)),
+    ])

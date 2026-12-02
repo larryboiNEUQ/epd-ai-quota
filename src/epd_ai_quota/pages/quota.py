@@ -25,6 +25,7 @@ from ..models import (
     BatteryReading,
     DashboardSnapshot,
     FetchStatus,
+    QuotaFetchResult,
     QuotaRow,
     QuotaSection,
     RenderedEpdImage,
@@ -244,7 +245,7 @@ class QuotaRenderer:
         draw.line([8, 275, EPD_WIDTH - 9, 275], fill=COLOR_BLACK, width=1)
 
         left_font = self._fonts.get(10, bold=False)
-        draw.text((8, 286), "来源: agy /usage · codex app-server", font=left_font, fill=COLOR_BLACK, anchor="lm")
+        draw.text((8, 286), snapshot.footer_source, font=left_font, fill=COLOR_BLACK, anchor="lm")
 
         right_label = snapshot.device_name
         if snapshot.rssi is not None:
@@ -253,13 +254,8 @@ class QuotaRenderer:
         draw.text((EPD_WIDTH - 8, 286), right_label, font=right_font, fill=COLOR_RED, anchor="rm")
 
 
-def _fetch_complete_sections(ctx: PageContext) -> tuple[QuotaSection, ...]:
-    """Fetch all provider sections and fail closed on any missing or failed provider."""
-    result = fetch_all_sections(
-        agy_flag=ctx.agy_bin,
-        codex_flag=ctx.codex_bin,
-        timeout_seconds=ctx.provider_timeout_seconds,
-    )
+def require_complete_sections(result: QuotaFetchResult) -> tuple[QuotaSection, ...]:
+    """Fail closed if any provider failed or returned no sections."""
     if result.status != FetchStatus.COMPLETE:
         details = "; ".join(
             f"{failure.provider} ({failure.reason}): {failure.detail}"
@@ -269,6 +265,32 @@ def _fetch_complete_sections(ctx: PageContext) -> tuple[QuotaSection, ...]:
             f"Quota fetch {result.status.value}: {details or 'no quota data returned'}"
         )
     return result.sections
+
+
+def sections_fingerprint(sections: Sequence[QuotaSection]) -> list[dict[str, object]]:
+    """Extract comparable row percentages (and optional used_cents) for refresh checks."""
+    items: list[dict[str, object]] = []
+    for section in sections:
+        for row in section.rows:
+            entry: dict[str, object] = {
+                "title": section.title,
+                "label": row.label,
+                "remaining_percent": row.remaining_percent,
+            }
+            if row.used_cents is not None:
+                entry["used_cents"] = row.used_cents
+            items.append(entry)
+    return items
+
+
+def _fetch_complete_sections(ctx: PageContext) -> tuple[QuotaSection, ...]:
+    """Fetch all provider sections and fail closed on any missing or failed provider."""
+    result = fetch_all_sections(
+        agy_flag=ctx.agy_bin,
+        codex_flag=ctx.codex_bin,
+        timeout_seconds=ctx.provider_timeout_seconds,
+    )
+    return require_complete_sections(result)
 
 
 def prepare_quota_page(ctx: PageContext) -> PageContext:
@@ -282,15 +304,7 @@ def quota_fingerprint(ctx: PageContext) -> list[dict[str, object]]:
     sections = ctx.prefetched
     if sections is None:
         sections = _fetch_complete_sections(ctx)
-    return [
-        {
-            "title": section.title,
-            "label": row.label,
-            "remaining_percent": row.remaining_percent,
-        }
-        for section in sections  # type: ignore[attr-defined]
-        for row in section.rows
-    ]
+    return sections_fingerprint(sections)  # type: ignore[arg-type]
 
 
 def render_quota_page(ctx: PageContext) -> RenderedEpdImage:

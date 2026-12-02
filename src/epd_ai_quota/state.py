@@ -43,7 +43,13 @@ def _parse_items(raw_items: object) -> list[dict[str, object]] | None:
             or not isinstance(pct, int)
         ):
             return None
-        parsed.append({"title": title, "label": label, "remaining_percent": pct})
+        item: dict[str, object] = {"title": title, "label": label, "remaining_percent": pct}
+        if "used_cents" in entry and entry["used_cents"] is not None:
+            used_cents = entry["used_cents"]
+            if isinstance(used_cents, bool) or not isinstance(used_cents, int) or used_cents < 0:
+                return None
+            item["used_cents"] = used_cents
+        parsed.append(item)
     return parsed
 
 
@@ -145,6 +151,15 @@ def _item_percent(item: dict[str, object]) -> int:
     return raw
 
 
+def _item_used_cents(item: dict[str, object]) -> int | None:
+    if "used_cents" not in item or item["used_cents"] is None:
+        return None
+    raw = item["used_cents"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"Invalid used_cents in fingerprint item: {raw!r}")
+    return raw
+
+
 def evaluate_quota_refresh(
     prev: RefreshState | None,
     current_items: list[dict[str, object]],
@@ -167,15 +182,28 @@ def evaluate_quota_refresh(
 
     try:
         pairs = [(_item_percent(p), _item_percent(c)) for p, c in zip(prev.items, current_items, strict=True)]
+        cents_pairs: list[tuple[int, int]] = []
+        for p, c in zip(prev.items, current_items, strict=True):
+            prev_cents = _item_used_cents(p)
+            curr_cents = _item_used_cents(c)
+            if prev_cents is not None and curr_cents is not None:
+                cents_pairs.append((prev_cents, curr_cents))
     except ValueError:
         return RefreshDecision(True, "structure-changed")
 
-    if any((curr_pct - prev_pct) >= policy.min_delta_pct or (curr_pct == 100 and prev_pct < 100) for prev_pct, curr_pct in pairs):
+    if any((curr_pct - prev_pct) >= policy.min_delta_pct or (curr_pct == 100 and prev_pct < 100) for prev_pct, curr_pct in pairs) or any(
+        (curr_cents == 0 and prev_cents > 0) or (prev_cents - curr_cents) >= 100
+        for prev_cents, curr_cents in cents_pairs
+    ):
         return RefreshDecision(True, "quota-reset")
     if any((prev_pct <= low_threshold) != (curr_pct <= low_threshold) for prev_pct, curr_pct in pairs):
         return RefreshDecision(True, "threshold-crossed")
     if any(abs(curr_pct - prev_pct) >= policy.min_delta_pct for prev_pct, curr_pct in pairs):
         return RefreshDecision(True, "delta")
+    if policy.min_delta_cents > 0 and any(
+        abs(curr_cents - prev_cents) >= policy.min_delta_cents for prev_cents, curr_cents in cents_pairs
+    ):
+        return RefreshDecision(True, "spend-delta")
 
     return RefreshDecision(False, "unchanged")
 

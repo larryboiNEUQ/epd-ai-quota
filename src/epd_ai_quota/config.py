@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,7 @@ _SUPPORTED_KEYS = frozenset({
     "battery",
     "if_changed",
     "min_delta",
+    "min_delta_dollars",
     "max_age",
 })
 
@@ -38,6 +40,7 @@ class AppConfig:
     battery: BatteryReading | None = None
     if_changed: bool | None = None
     min_delta: int | None = None
+    min_delta_dollars: float | None = None
     max_age: int | None = None
 
 
@@ -75,6 +78,20 @@ def _optional_int(data: dict[str, object], key: str, path: Path, *, min_value: i
     return value
 
 
+def _optional_non_negative_float(data: dict[str, object], key: str, path: Path) -> float | None:
+    if key not in data:
+        return None
+    value = data[key]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+    ):
+        raise ConfigError(f"{path}: '{key}' must be a finite number >= 0")
+    return float(value)
+
+
 def load_config(config_path: str | Path | None = None) -> AppConfig:
     """Load optional TOML config from explicit path or ~/.config/epd-ai-quota/config.toml."""
     if config_path is not None:
@@ -99,6 +116,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     timeout = _optional_int(data, "timeout", resolved, min_value=1)
     if_changed = _optional_bool(data, "if_changed", resolved)
     min_delta = _optional_int(data, "min_delta", resolved, min_value=0)
+    min_delta_dollars = _optional_non_negative_float(data, "min_delta_dollars", resolved)
     max_age = _optional_int(data, "max_age", resolved, min_value=0)
 
     battery: BatteryReading | None = None
@@ -115,5 +133,6 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         battery=battery,
         if_changed=if_changed,
         min_delta=min_delta,
+        min_delta_dollars=min_delta_dollars,
         max_age=max_age,
     )

@@ -37,10 +37,11 @@ pytest -v
 ```bash
 epd-screen --list-pages
 epd-screen --page quota --preview-only --preview preview-quota.png
+epd-screen --page work --preview-only --preview preview-work.png
 epd-quota --device NRF_EPD_7836
 ```
 
-`ai-quota` 为 `quota` 的别名；未指定目标参数时默认运行配置文件中的 `default_page`（未配置则为 `quota`）。
+`ai-quota` 为 `quota` 的别名；`work`（别名 `cursor`、`work-quota`）在保留 AGY `Gemini Models` 与 `Codex` 的同时将 `Claude & GPT` 替换为本地 Cursor Enterprise 月度美元消费额度；未指定目标参数时默认运行配置文件中的 `default_page`（未配置则为 `quota`）。
 
 ### 2. 静态图片模式（`--image`）
 
@@ -71,6 +72,7 @@ default_page = "quota"
 timeout = 30
 if_changed = false
 min_delta = 3
+min_delta_dollars = 0.0
 max_age = 0
 # agy_bin = "/opt/homebrew/bin/agy"
 # codex_bin = "/opt/homebrew/bin/codex"
@@ -101,6 +103,7 @@ max_age = 0
 | `--if-changed` / `--no-if-changed` | `false` | 仅在内容发生显著变化时连接 BLE 刷屏，否则跳过 |
 | `--force` | `false` | 即使启用 `--if-changed` 也强制刷屏 |
 | `--min-delta <pct>` | `3` | `--if-changed` 模式下触发刷屏的最小配额百分比变化 |
+| `--min-delta-dollars <float>` | `0` | `--if-changed` 模式下触发刷屏的最小美元消费变化（`0` 表示禁用，仅按 `--min-delta` 百分比触发） |
 | `--max-age <sec>` | `0` | `--if-changed` 模式下最长未刷新强制心跳秒数（`0` 表示禁用；例如设为 `3600` 可每小时心跳刷新） |
 | `--state-file <path>` | `~/.cache/epd-ai-quota/<device>.json` | 自定义设备当前屏幕状态缓存文件路径 |
 | `--help`, `-h` | 无 | 显示帮助信息 |

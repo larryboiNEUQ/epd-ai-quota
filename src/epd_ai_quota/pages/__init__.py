@@ -72,3 +72,4 @@ def list_pages() -> tuple[PageDefinition, ...]:
 
 
 from . import quota as _quota_page  # noqa: E402, F401
+from . import work as _work_page  # noqa: E402, F401

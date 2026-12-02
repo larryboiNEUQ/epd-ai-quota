@@ -71,10 +71,23 @@ class QuotaRow:
     label: str
     remaining_percent: int
     reset_text: str
+    used_cents: int | None = None
 
     def __post_init__(self) -> None:
         clamped = max(0, min(100, int(self.remaining_percent)))
         object.__setattr__(self, "remaining_percent", clamped)
+        if self.used_cents is not None:
+            if isinstance(self.used_cents, bool):
+                raise ValueError("used_cents must be an integer or None")
+            object.__setattr__(self, "used_cents", int(self.used_cents))
+
+
+class QuotaFetchError(RuntimeError):
+    """Raised when a quota provider is missing, fails, or returns invalid data."""
+
+    def __init__(self, message: str, *, reason: str = "provider-error") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,7 @@ class DashboardSnapshot:
     battery: BatteryReading | None = None
     device_name: str = "NRF_EPD_7836"
     rssi: int | None = None
+    footer_source: str = "来源: agy /usage · codex app-server"
 
 
 @dataclass(frozen=True)
@@ -263,12 +277,19 @@ class RefreshPolicy:
 
     min_delta_pct: int = 3
     max_stale_seconds: int = 0
+    min_delta_cents: int = 0
 
     def __post_init__(self) -> None:
         if isinstance(self.min_delta_pct, bool) or self.min_delta_pct < 0:
             raise ValueError("min_delta_pct must be a non-negative integer")
         if isinstance(self.max_stale_seconds, bool) or self.max_stale_seconds < 0:
             raise ValueError("max_stale_seconds must be a non-negative integer")
+        if (
+            isinstance(self.min_delta_cents, bool)
+            or not isinstance(self.min_delta_cents, int)
+            or self.min_delta_cents < 0
+        ):
+            raise ValueError("min_delta_cents must be a non-negative integer")
 
 
 @dataclass(frozen=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -40,6 +41,7 @@ DEFAULT_DEVICE_NAME = "NRF_EPD_7836"
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_PAGE_NAME = "quota"
 DEFAULT_MIN_DELTA_PCT = 3
+DEFAULT_MIN_DELTA_DOLLARS = 0.0
 DEFAULT_MAX_AGE_SECONDS = 0
 
 
@@ -68,8 +70,18 @@ def _positive_float(raw: str) -> float:
         value = float(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"invalid number: {raw!r}") from exc
-    if value <= 0.0:
+    if not math.isfinite(value) or value <= 0.0:
         raise argparse.ArgumentTypeError("contrast must be positive")
+    return value
+
+
+def _non_negative_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number: {raw!r}") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise argparse.ArgumentTypeError("value must be a finite non-negative number")
     return value
 
 
@@ -133,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Minimum quota percentage change to trigger refresh with --if-changed (default: {DEFAULT_MIN_DELTA_PCT})",
     )
     parser.add_argument(
+        "--min-delta-dollars",
+        type=_non_negative_float,
+        default=None,
+        help=f"Minimum dollar spend change to trigger refresh with --if-changed; 0 disables (default: {DEFAULT_MIN_DELTA_DOLLARS:g})",
+    )
+    parser.add_argument(
         "--max-age",
         type=_non_negative_int,
         default=None,
@@ -186,12 +204,21 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         if ns.min_delta is not None
         else (cfg.min_delta if cfg.min_delta is not None else DEFAULT_MIN_DELTA_PCT)
     )
+    min_delta_dollars = (
+        ns.min_delta_dollars
+        if ns.min_delta_dollars is not None
+        else (cfg.min_delta_dollars if cfg.min_delta_dollars is not None else DEFAULT_MIN_DELTA_DOLLARS)
+    )
     max_age = (
         ns.max_age
         if ns.max_age is not None
         else (cfg.max_age if cfg.max_age is not None else DEFAULT_MAX_AGE_SECONDS)
     )
-    refresh_policy = RefreshPolicy(min_delta_pct=min_delta, max_stale_seconds=max_age)
+    refresh_policy = RefreshPolicy(
+        min_delta_pct=min_delta,
+        max_stale_seconds=max_age,
+        min_delta_cents=round(min_delta_dollars * 100),
+    )
 
     if ns.image is not None:
         target = StaticImageTarget(
