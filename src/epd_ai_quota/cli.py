@@ -165,10 +165,11 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         parser.error(str(exc))
 
     device_name = ns.device or cfg.device or DEFAULT_DEVICE_NAME
+    provider_timeout_seconds = ns.timeout if ns.timeout is not None else cfg.timeout
     timeout_seconds = (
-        ns.timeout
-        if ns.timeout is not None
-        else (cfg.timeout if cfg.timeout is not None else DEFAULT_TIMEOUT_SECONDS)
+        provider_timeout_seconds
+        if provider_timeout_seconds is not None
+        else DEFAULT_TIMEOUT_SECONDS
     )
     battery = ns.battery if ns.battery is not None else cfg.battery
     agy_bin = ns.agy_bin if ns.agy_bin is not None else cfg.agy_bin
@@ -225,6 +226,7 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         preview_only=ns.preview_only,
         config_path=ns.config_path,
         timeout_seconds=timeout_seconds,
+        provider_timeout_seconds=provider_timeout_seconds,
         list_pages=ns.list_pages,
         if_changed=if_changed,
         force=ns.force,
@@ -376,11 +378,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             agy_bin=target.agy_bin,
             codex_bin=target.codex_bin,
             timeout_seconds=options.timeout_seconds,
+            provider_timeout_seconds=options.provider_timeout_seconds,
         )
         if page.prepare_fn is not None:
             base_ctx = page.prepare_fn(base_ctx)
-    except (ValueError, QuotaFetchError) as exc:
+    except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except QuotaFetchError as exc:
+        print(f"Error: {exc}; display and state preserved.", file=sys.stderr)
         return 1
 
     if options.preview_only:

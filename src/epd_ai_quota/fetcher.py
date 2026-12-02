@@ -2,21 +2,36 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import math
 import os
+import queue
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
-from .models import BadgeStyle, QuotaRow, QuotaSection
+from .models import BadgeStyle, ProviderFailure, QuotaFetchResult, QuotaRow, QuotaSection
+
+DEFAULT_AGY_TIMEOUT_SECONDS = 60
+DEFAULT_CODEX_TIMEOUT_SECONDS = 30
+_STDERR_TAIL_BYTES = 2048
 
 
 class QuotaFetchError(RuntimeError):
     """Raised when a quota CLI binary is missing, fails, or returns invalid data."""
+
+    def __init__(self, message: str, *, reason: str = "provider-error") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def _is_windows() -> bool:
@@ -254,30 +269,42 @@ def parse_antigravity_usage_json(
     try:
         root = json.loads(raw_data)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise QuotaFetchError(f"Invalid agy JSON: {exc}") from exc
+        raise QuotaFetchError(f"Invalid agy JSON: {exc}", reason="invalid-payload") from exc
 
     if not isinstance(root, dict):
-        raise QuotaFetchError("Invalid agy JSON: root is not an object")
+        raise QuotaFetchError("Invalid agy JSON: root is not an object", reason="invalid-payload")
 
     status = root.get("status")
     if isinstance(status, str) and status.upper() != "SUCCESS":
         msg = root.get("error") or root.get("response") or status
-        raise QuotaFetchError(f"agy /usage failed: {msg}")
+        raise QuotaFetchError(f"agy /usage failed: {msg}", reason="provider-error")
 
     command = root.get("command")
     data_obj = command.get("data") if isinstance(command, dict) else None
     groups = data_obj.get("groups") if isinstance(data_obj, dict) else None
     if not isinstance(groups, list):
-        raise QuotaFetchError("Invalid agy JSON: missing command.data.groups")
+        raise QuotaFetchError("Invalid agy JSON: missing command.data.groups", reason="invalid-payload")
 
     sections: list[QuotaSection] = []
     for group in groups:
         if not isinstance(group, dict):
-            continue
+            raise QuotaFetchError("Invalid agy JSON: group entry is not an object", reason="invalid-payload")
         raw_name = str(group.get("name") or "Antigravity")
         title = _map_antigravity_group_name(raw_name)
         raw_buckets = group.get("buckets")
-        buckets = [b for b in raw_buckets if isinstance(b, dict)] if isinstance(raw_buckets, list) else []
+        if not isinstance(raw_buckets, list):
+            raise QuotaFetchError(
+                f"Invalid agy JSON: group {title!r} missing buckets list",
+                reason="invalid-payload",
+            )
+        buckets: list[dict[str, Any]] = []
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict):
+                raise QuotaFetchError(
+                    f"Invalid agy JSON: group {title!r} contains non-object bucket",
+                    reason="invalid-payload",
+                )
+            buckets.append(bucket)
         buckets.sort(key=lambda b: _window_sort_order(b.get("window")))
 
         rows: list[QuotaRow] = []
@@ -287,15 +314,33 @@ def parse_antigravity_usage_json(
                 window if isinstance(window, str) else None,
                 bucket.get("name") if isinstance(bucket.get("name"), str) else None,
             )
-            fraction_raw = bucket.get("remaining_fraction", 0.0)
-            try:
-                fraction = float(fraction_raw)
-            except (TypeError, ValueError):
-                fraction = 0.0
+            fraction_raw = bucket.get("remaining_fraction")
+            if (
+                fraction_raw is None
+                or isinstance(fraction_raw, bool)
+                or not isinstance(fraction_raw, (int, float))
+                or not math.isfinite(float(fraction_raw))
+            ):
+                raise QuotaFetchError(
+                    f"Invalid agy JSON: group {title!r} bucket {label!r} has invalid remaining_fraction: {fraction_raw!r}",
+                    reason="invalid-payload",
+                )
+            fraction = float(fraction_raw)
+            if fraction < 0.0 or fraction > 1.0:
+                raise QuotaFetchError(
+                    f"Invalid agy JSON: group {title!r} bucket {label!r} remaining_fraction out of [0, 1]: {fraction_raw!r}",
+                    reason="invalid-payload",
+                )
             pct = max(0, min(100, round(fraction * 100.0)))
             reset_raw = bucket.get("reset_time")
             reset_text = format_reset_date(reset_raw if isinstance(reset_raw, str) else "", now=now)
             rows.append(QuotaRow(label=label, remaining_percent=pct, reset_text=reset_text))
+
+        if not rows:
+            raise QuotaFetchError(
+                f"Invalid agy JSON: group {title!r} has no valid quota rows",
+                reason="invalid-payload",
+            )
 
         sections.append(
             QuotaSection(
@@ -305,6 +350,9 @@ def parse_antigravity_usage_json(
                 rows=tuple(rows),
             )
         )
+
+    if not sections:
+        raise QuotaFetchError("Invalid agy JSON: no quota groups found", reason="invalid-payload")
 
     return sections
 
@@ -325,16 +373,35 @@ def _codex_window_label(duration_mins: int | None) -> str:
     return f"{duration_mins}m"
 
 
-def _parse_codex_window(window_obj: Any, now: datetime | None) -> tuple[int, QuotaRow] | None:
+def _parse_codex_window(
+    window_obj: Any,
+    window_name: str,
+    now: datetime | None,
+) -> tuple[int, QuotaRow] | None:
+    if window_obj is None:
+        return None
     if not isinstance(window_obj, dict):
-        return None
+        raise QuotaFetchError(
+            f"Invalid codex JSON: {window_name} window is not an object",
+            reason="invalid-payload",
+        )
     used_raw = window_obj.get("usedPercent")
-    if used_raw is None or isinstance(used_raw, bool):
-        return None
-    try:
-        used_pct = float(used_raw)
-    except (TypeError, ValueError):
-        return None
+    if (
+        used_raw is None
+        or isinstance(used_raw, bool)
+        or not isinstance(used_raw, (int, float))
+        or not math.isfinite(float(used_raw))
+    ):
+        raise QuotaFetchError(
+            f"Invalid codex JSON: {window_name}.usedPercent is invalid: {used_raw!r}",
+            reason="invalid-payload",
+        )
+    used_pct = float(used_raw)
+    if used_pct < 0.0 or used_pct > 100.0:
+        raise QuotaFetchError(
+            f"Invalid codex JSON: {window_name}.usedPercent out of [0, 100]: {used_raw!r}",
+            reason="invalid-payload",
+        )
     remaining = max(0, min(100, 100 - round(used_pct)))
 
     duration_raw = window_obj.get("windowDurationMins")
@@ -355,14 +422,17 @@ def parse_codex_rate_limits_result(
     try:
         root = json.loads(raw_data)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise QuotaFetchError(f"Invalid codex JSON: {exc}") from exc
+        raise QuotaFetchError(f"Invalid codex JSON: {exc}", reason="invalid-payload") from exc
 
     if not isinstance(root, dict):
-        raise QuotaFetchError("Invalid codex JSON: root is not an object")
+        raise QuotaFetchError("Invalid codex JSON: root is not an object", reason="invalid-payload")
 
     err = root.get("error")
     if isinstance(err, dict):
-        raise QuotaFetchError(f"codex JSON-RPC error: {err.get('message') or 'unknown error'}")
+        raise QuotaFetchError(
+            f"codex JSON-RPC error: {err.get('message') or 'unknown error'}",
+            reason="provider-error",
+        )
 
     result_obj = root.get("result") if isinstance(root.get("result"), dict) else root
     rate_limits: dict[str, Any] | None = None
@@ -374,7 +444,7 @@ def parse_codex_rate_limits_result(
             rate_limits = codex_entry
 
     if rate_limits is None:
-        raise QuotaFetchError("Invalid codex JSON: missing rateLimits")
+        raise QuotaFetchError("Invalid codex JSON: missing rateLimits", reason="invalid-payload")
 
     plan_raw = rate_limits.get("planType")
     if isinstance(plan_raw, str) and plan_raw.strip():
@@ -386,12 +456,12 @@ def parse_codex_rate_limits_result(
 
     parsed_rows: list[tuple[int, QuotaRow]] = []
     for key in ("secondary", "primary"):
-        item = _parse_codex_window(rate_limits.get(key), now=now)
+        item = _parse_codex_window(rate_limits.get(key), key, now=now)
         if item is not None:
             parsed_rows.append(item)
 
     if not parsed_rows:
-        raise QuotaFetchError("Invalid codex JSON: no rate limit windows found")
+        raise QuotaFetchError("Invalid codex JSON: no rate limit windows found", reason="invalid-payload")
 
     parsed_rows.sort(key=lambda pair: pair[0])
     return QuotaSection(
@@ -402,32 +472,350 @@ def parse_codex_rate_limits_result(
     )
 
 
-def fetch_antigravity(binary_path: str, timeout_seconds: int = 30) -> list[QuotaSection]:
+_CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+_kernel32_cache: Any = None
+
+
+def _get_kernel32() -> Any:
+    """Return a configured kernel32 WinDLL instance with explicit 64-bit types."""
+    global _kernel32_cache
+    if _kernel32_cache is not None:
+        return _kernel32_cache
+
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    kernel32.Thread32First.restype = wintypes.BOOL
+
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+
+    _kernel32_cache = (
+        kernel32,
+        _JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        _THREADENTRY32,
+        wintypes.HANDLE(-1).value,
+    )
+    return _kernel32_cache
+
+
+class _WindowsProcessJob:
+    """Manage a Windows Job Object so a subprocess and all descendants terminate together."""
+
+    def __init__(self) -> None:
+        kernel32, ext_info_cls, thread_entry_cls, invalid_handle = _get_kernel32()
+        self._kernel32 = kernel32
+        self._thread_entry_cls = thread_entry_cls
+        self._invalid_handle = invalid_handle
+
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            err = ctypes.WinError(ctypes.get_last_error())
+            raise QuotaFetchError(f"CreateJobObjectW failed: {err}", reason="launch-error")
+        self._handle: int | None = int(handle)
+
+        try:
+            info = ext_info_cls()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                err = ctypes.WinError(ctypes.get_last_error())
+                raise QuotaFetchError(f"SetInformationJobObject failed: {err}", reason="launch-error")
+        except Exception:
+            self.terminate_and_close()
+            raise
+
+    def assign(self, proc: subprocess.Popen[Any]) -> None:
+        """Assign a suspended process to this job object; kills the process on failure."""
+        assert self._handle is not None
+        ok = self._kernel32.AssignProcessToJobObject(self._handle, int(proc._handle))  # type: ignore[attr-defined]
+        if not ok:
+            err = ctypes.WinError(ctypes.get_last_error())
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self.terminate_and_close()
+            raise QuotaFetchError(
+                f"AssignProcessToJobObject failed for pid {proc.pid}: {err}",
+                reason="launch-error",
+            )
+
+    def resume_process(self, pid: int) -> None:
+        """Resume suspended threads belonging to `pid` after job assignment."""
+        snap = self._kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if not snap or int(snap) == self._invalid_handle:
+            err = ctypes.WinError(ctypes.get_last_error())
+            self.terminate_and_close()
+            raise QuotaFetchError(f"CreateToolhelp32Snapshot failed: {err}", reason="launch-error")
+
+        resumed = 0
+        try:
+            entry = self._thread_entry_cls()
+            entry.dwSize = ctypes.sizeof(self._thread_entry_cls)
+            has_next = self._kernel32.Thread32First(snap, ctypes.byref(entry))
+            while has_next:
+                if int(entry.th32OwnerProcessID) == pid:
+                    hthread = self._kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                    if hthread:
+                        try:
+                            prev_count = self._kernel32.ResumeThread(hthread)
+                            if prev_count == 0xFFFFFFFF:
+                                err = ctypes.WinError(ctypes.get_last_error())
+                                raise QuotaFetchError(
+                                    f"ResumeThread failed for pid {pid} tid {entry.th32ThreadID}: {err}",
+                                    reason="launch-error",
+                                )
+                            resumed += 1
+                        finally:
+                            self._kernel32.CloseHandle(hthread)
+                has_next = self._kernel32.Thread32Next(snap, ctypes.byref(entry))
+        except Exception:
+            self.terminate_and_close()
+            raise
+        finally:
+            self._kernel32.CloseHandle(snap)
+
+        if resumed == 0:
+            self.terminate_and_close()
+            raise QuotaFetchError(
+                f"No suspended thread found to resume for pid {pid}",
+                reason="launch-error",
+            )
+
+    def terminate_and_close(self) -> None:
+        """Terminate all processes in the job and close the job handle."""
+        if self._handle is None:
+            return
+        handle = self._handle
+        self._handle = None
+        try:
+            self._kernel32.TerminateJobObject(handle, 1)
+        finally:
+            self._kernel32.CloseHandle(handle)
+
+
+class _PosixProcessGroup:
+    """Manage a POSIX process group so a subprocess and its descendants terminate together."""
+
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self._proc = proc
+        self._closed = False
+
+    def terminate_and_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if self._proc.poll() is None:
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
+
+
+def _launch_managed_process(
+    cmd: list[str],
+    *,
+    stdin: Any,
+    stdout: Any,
+    stderr: Any,
+    env: dict[str, str],
+    text: bool = False,
+) -> tuple[subprocess.Popen[Any], _WindowsProcessJob | _PosixProcessGroup]:
+    """Launch a subprocess inside an OS process-tree lifetime boundary."""
+    if _is_windows():
+        job = _WindowsProcessJob()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                text=text,
+                encoding="utf-8" if text else None,
+                errors="replace" if text else None,
+                env=env,
+                creationflags=_subprocess_creation_flags() | _CREATE_SUSPENDED,
+            )
+        except OSError as exc:
+            job.terminate_and_close()
+            raise QuotaFetchError(f"Failed to launch {cmd[0]}: {exc}", reason="launch-error") from exc
+        job.assign(proc)
+        job.resume_process(proc.pid)
+        return proc, job
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise QuotaFetchError(f"Failed to launch {cmd[0]}: {exc}", reason="launch-error") from exc
+    return proc, _PosixProcessGroup(proc)
+
+
+def _reap_process(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _read_temp_tail(tmp_file: IO[bytes], max_bytes: int = _STDERR_TAIL_BYTES) -> str:
+    tmp_file.flush()
+    tmp_file.seek(0, os.SEEK_END)
+    size = tmp_file.tell()
+    tmp_file.seek(max(0, size - max_bytes), os.SEEK_SET)
+    return tmp_file.read().decode("utf-8", errors="replace").strip()
+
+
+def fetch_antigravity(
+    binary_path: str,
+    timeout_seconds: int = DEFAULT_AGY_TIMEOUT_SECONDS,
+) -> list[QuotaSection]:
     """Run `agy -p /usage --output-format json` and parse its output."""
     cmd = _wrap_command(binary_path, ["-p", "/usage", "--output-format", "json"])
-    try:
-        proc = subprocess.run(
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdout_file,
+        tempfile.TemporaryFile(mode="w+b") as stderr_file,
+    ):
+        proc, tree = _launch_managed_process(
             cmd,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
+            stdout=stdout_file,
+            stderr=stderr_file,
             env=_augmented_env(),
-            creationflags=_subprocess_creation_flags(),
+            text=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise QuotaFetchError(f"agy timed out after {timeout_seconds}s") from exc
+        try:
+            try:
+                returncode = proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired as exc:
+                tree.terminate_and_close()
+                _reap_process(proc)
+                raise QuotaFetchError(
+                    f"agy timed out after {timeout_seconds}s",
+                    reason="timeout",
+                ) from exc
+        finally:
+            tree.terminate_and_close()
+            _reap_process(proc)
 
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise QuotaFetchError(f"agy exited with {proc.returncode}: {detail}")
+        if returncode != 0:
+            detail = _read_temp_tail(stderr_file) or _read_temp_tail(stdout_file)
+            raise QuotaFetchError(
+                f"agy exited with {returncode}: {detail}",
+                reason="provider-error",
+            )
 
-    return parse_antigravity_usage_json(proc.stdout)
+        stdout_file.flush()
+        stdout_file.seek(0)
+        stdout_text = stdout_file.read().decode("utf-8", errors="replace")
+
+    return parse_antigravity_usage_json(stdout_text)
 
 
-def fetch_codex(binary_path: str, timeout_seconds: int = 30) -> QuotaSection:
+def fetch_codex(
+    binary_path: str,
+    timeout_seconds: int = DEFAULT_CODEX_TIMEOUT_SECONDS,
+) -> QuotaSection:
     """Query `codex app-server` over stdio JSON-RPC for account rate limits."""
     cmd = _wrap_command(binary_path, ["app-server"])
     requests = "\n".join([
@@ -436,28 +824,74 @@ def fetch_codex(binary_path: str, timeout_seconds: int = 30) -> QuotaSection:
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}),
     ]) + "\n"
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_augmented_env(),
-        creationflags=_subprocess_creation_flags(),
-    )
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        proc, tree = _launch_managed_process(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            env=_augmented_env(),
+            text=True,
+        )
+        line_queue: queue.Queue[tuple[str, str | BaseException | None]] = queue.Queue()
 
-    result_box: list[QuotaSection | BaseException] = []
+        def _read_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw_line in iter(proc.stdout.readline, ""):
+                    line_queue.put(("line", raw_line))
+                line_queue.put(("eof", None))
+            except BaseException as exc:  # pragma: no cover - surfaced to caller
+                line_queue.put(("error", exc))
 
-    def _communicate() -> None:
+        reader = threading.Thread(
+            target=_read_stdout,
+            name="codex-stdout-reader",
+            daemon=True,
+        )
+        reader_started = False
+        deadline = time.monotonic() + timeout_seconds
         try:
+            reader.start()
+            reader_started = True
             assert proc.stdin is not None
-            assert proc.stdout is not None
-            proc.stdin.write(requests)
-            proc.stdin.flush()
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
+            try:
+                proc.stdin.write(requests)
+                proc.stdin.flush()
+            except OSError:
+                pass
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QuotaFetchError(
+                        f"codex app-server timed out after {timeout_seconds}s",
+                        reason="timeout",
+                    )
+                try:
+                    kind, payload = line_queue.get(timeout=remaining)
+                except queue.Empty as exc:
+                    raise QuotaFetchError(
+                        f"codex app-server timed out after {timeout_seconds}s",
+                        reason="timeout",
+                    ) from exc
+
+                if kind == "error":
+                    assert isinstance(payload, BaseException)
+                    raise QuotaFetchError(
+                        f"codex app-server read failed: {payload}",
+                        reason="provider-error",
+                    ) from payload
+                if kind == "eof":
+                    stderr_tail = _read_temp_tail(stderr_file)
+                    raise QuotaFetchError(
+                        "codex app-server closed before rateLimits response"
+                        + (f": {stderr_tail}" if stderr_tail else ""),
+                        reason="provider-error",
+                    )
+
+                assert isinstance(payload, str)
+                line = payload.strip()
                 if not line:
                     continue
                 try:
@@ -465,95 +899,82 @@ def fetch_codex(binary_path: str, timeout_seconds: int = 30) -> QuotaSection:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(obj, dict) and obj.get("id") == 2:
-                    result_box.append(parse_codex_rate_limits_result(line))
-                    return
-            stderr_left = proc.stderr.read().strip() if proc.stderr else ""
-            result_box.append(
-                QuotaFetchError(
-                    f"codex app-server closed before rateLimits response"
-                    + (f": {stderr_left}" if stderr_left else "")
-                )
-            )
-        except BaseException as exc:  # pragma: no cover - surfaced to caller
-            result_box.append(exc)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_communicate)
-        try:
-            future.result(timeout=timeout_seconds)
-        except TimeoutError as exc:
-            proc.kill()
-            proc.wait()
-            raise QuotaFetchError(f"codex app-server timed out after {timeout_seconds}s") from exc
+                    return parse_codex_rate_limits_result(line)
         finally:
-            if proc.poll() is None:
-                proc.terminate()
+            tree.terminate_and_close()
+            if reader_started:
+                reader.join(timeout=2.0)
+            _reap_process(proc)
+            if proc.stdin is not None:
                 try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-
-    outcome = result_box[0]
-    if isinstance(outcome, BaseException):
-        raise outcome
-    return outcome
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.stdout is not None and (not reader_started or not reader.is_alive()):
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
 
 def fetch_all_sections(
     agy_flag: str | None = None,
     codex_flag: str | None = None,
-    timeout_seconds: int = 30,
-) -> tuple[QuotaSection, ...]:
-    """Fetch Antigravity and Codex quota sections concurrently with graceful fallback."""
+    timeout_seconds: int | None = None,
+) -> QuotaFetchResult:
+    """Fetch Antigravity and Codex quota sections concurrently with typed failure tracking."""
+    agy_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_AGY_TIMEOUT_SECONDS
+    codex_timeout = timeout_seconds if timeout_seconds is not None else DEFAULT_CODEX_TIMEOUT_SECONDS
 
-    def _fetch_agy() -> list[QuotaSection]:
-        bin_path = resolve_binary("agy", cli_flag=agy_flag, env_key="AGY_BIN")
-        if not bin_path:
-            raise QuotaFetchError("agy binary not found (set AGY_BIN or pass --agy-bin)")
-        return fetch_antigravity(bin_path, timeout_seconds=timeout_seconds)
+    def _run_agy() -> tuple[list[QuotaSection], ProviderFailure | None, float]:
+        t0 = time.monotonic()
+        try:
+            bin_path = resolve_binary("agy", cli_flag=agy_flag, env_key="AGY_BIN")
+            if not bin_path:
+                raise QuotaFetchError(
+                    "agy binary not found (set AGY_BIN or pass --agy-bin)",
+                    reason="missing-binary",
+                )
+            return fetch_antigravity(bin_path, timeout_seconds=agy_timeout), None, time.monotonic() - t0
+        except QuotaFetchError as exc:
+            return [], ProviderFailure("agy", exc.reason, str(exc)), time.monotonic() - t0
+        except Exception as exc:
+            return [], ProviderFailure("agy", "provider-error", str(exc)), time.monotonic() - t0
 
-    def _fetch_codex() -> QuotaSection:
-        bin_path = resolve_binary("codex", cli_flag=codex_flag, env_key="CODEX_BIN")
-        if not bin_path:
-            raise QuotaFetchError("codex binary not found (set CODEX_BIN or pass --codex-bin)")
-        return fetch_codex(bin_path, timeout_seconds=timeout_seconds)
+    def _run_codex() -> tuple[list[QuotaSection], ProviderFailure | None, float]:
+        t0 = time.monotonic()
+        try:
+            bin_path = resolve_binary("codex", cli_flag=codex_flag, env_key="CODEX_BIN")
+            if not bin_path:
+                raise QuotaFetchError(
+                    "codex binary not found (set CODEX_BIN or pass --codex-bin)",
+                    reason="missing-binary",
+                )
+            return [fetch_codex(bin_path, timeout_seconds=codex_timeout)], None, time.monotonic() - t0
+        except QuotaFetchError as exc:
+            return [], ProviderFailure("codex", exc.reason, str(exc)), time.monotonic() - t0
+        except Exception as exc:
+            return [], ProviderFailure("codex", "provider-error", str(exc)), time.monotonic() - t0
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        agy_future = pool.submit(_fetch_agy)
-        codex_future = pool.submit(_fetch_codex)
+        agy_future = pool.submit(_run_agy)
+        codex_future = pool.submit(_run_codex)
+        outcomes = [
+            ("agy", *agy_future.result()),
+            ("codex", *codex_future.result()),
+        ]
 
-        sections: list[QuotaSection] = []
-        try:
-            sections.extend(agy_future.result())
-        except Exception as exc:
-            print(f"[warn] Antigravity fetch failed: {exc}", file=sys.stderr)
-            sections.extend([
-                QuotaSection(
-                    title="Gemini Models",
-                    badge="AGY",
-                    badge_style=BadgeStyle.BLACK,
-                    rows=(QuotaRow(label="状态", remaining_percent=0, reset_text="暂不可用"),),
-                ),
-                QuotaSection(
-                    title="Claude & GPT",
-                    badge="AGY",
-                    badge_style=BadgeStyle.BLACK,
-                    rows=(QuotaRow(label="状态", remaining_percent=0, reset_text="暂不可用"),),
-                ),
-            ])
-
-        try:
-            sections.append(codex_future.result())
-        except Exception as exc:
-            print(f"[warn] Codex fetch failed: {exc}", file=sys.stderr)
-            sections.append(
-                QuotaSection(
-                    title="Codex",
-                    badge="GPT",
-                    badge_style=BadgeStyle.RED,
-                    rows=(QuotaRow(label="状态", remaining_percent=0, reset_text="暂不可用"),),
-                )
+    sections: list[QuotaSection] = []
+    failures: list[ProviderFailure] = []
+    for provider, provider_sections, failure, elapsed in outcomes:
+        if failure is not None:
+            print(
+                f"[warn] {provider} failed ({failure.reason}, {elapsed:.1f}s): {failure.detail}",
+                file=sys.stderr,
             )
+            failures.append(failure)
+        else:
+            print(f"[fetch] {provider} ok ({elapsed:.1f}s)", file=sys.stderr)
+            sections.extend(provider_sections)
 
-    return tuple(sections)
+    return QuotaFetchResult(sections=tuple(sections), failures=tuple(failures))

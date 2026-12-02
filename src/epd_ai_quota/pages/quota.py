@@ -8,7 +8,7 @@ from typing import Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-from ..fetcher import fetch_all_sections
+from ..fetcher import QuotaFetchError, fetch_all_sections
 from ..imaging import (
     COLOR_BLACK,
     COLOR_RED,
@@ -20,7 +20,15 @@ from ..imaging import (
     quantize_and_pack_bwr,
 )
 from ..lunar import format_lunar_date
-from ..models import BadgeStyle, BatteryReading, DashboardSnapshot, QuotaRow, QuotaSection, RenderedEpdImage
+from ..models import (
+    BadgeStyle,
+    BatteryReading,
+    DashboardSnapshot,
+    FetchStatus,
+    QuotaRow,
+    QuotaSection,
+    RenderedEpdImage,
+)
 from . import PageContext, PageDefinition, register_page
 
 _WEEKDAYS_ZH: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -245,13 +253,27 @@ class QuotaRenderer:
         draw.text((EPD_WIDTH - 8, 286), right_label, font=right_font, fill=COLOR_RED, anchor="rm")
 
 
-def prepare_quota_page(ctx: PageContext) -> PageContext:
-    """Fetch AI quota sections before BLE scanning so GATT connection stays short."""
-    sections = fetch_all_sections(
+def _fetch_complete_sections(ctx: PageContext) -> tuple[QuotaSection, ...]:
+    """Fetch all provider sections and fail closed on any missing or failed provider."""
+    result = fetch_all_sections(
         agy_flag=ctx.agy_bin,
         codex_flag=ctx.codex_bin,
-        timeout_seconds=ctx.timeout_seconds,
+        timeout_seconds=ctx.provider_timeout_seconds,
     )
+    if result.status != FetchStatus.COMPLETE:
+        details = "; ".join(
+            f"{failure.provider} ({failure.reason}): {failure.detail}"
+            for failure in result.failures
+        )
+        raise QuotaFetchError(
+            f"Quota fetch {result.status.value}: {details or 'no quota data returned'}"
+        )
+    return result.sections
+
+
+def prepare_quota_page(ctx: PageContext) -> PageContext:
+    """Fetch AI quota sections before BLE scanning so GATT connection stays short."""
+    sections = _fetch_complete_sections(ctx)
     return replace(ctx, prefetched=sections)
 
 
@@ -259,11 +281,7 @@ def quota_fingerprint(ctx: PageContext) -> list[dict[str, object]]:
     """Extract comparable section/row percentages for change-triggered refresh."""
     sections = ctx.prefetched
     if sections is None:
-        sections = fetch_all_sections(
-            agy_flag=ctx.agy_bin,
-            codex_flag=ctx.codex_bin,
-            timeout_seconds=ctx.timeout_seconds,
-        )
+        sections = _fetch_complete_sections(ctx)
     return [
         {
             "title": section.title,
@@ -279,11 +297,7 @@ def render_quota_page(ctx: PageContext) -> RenderedEpdImage:
     """Render the live Antigravity + Codex quota dashboard."""
     sections = ctx.prefetched
     if sections is None:
-        sections = fetch_all_sections(
-            agy_flag=ctx.agy_bin,
-            codex_flag=ctx.codex_bin,
-            timeout_seconds=ctx.timeout_seconds,
-        )
+        sections = _fetch_complete_sections(ctx)
     snapshot = DashboardSnapshot(
         generated_at=ctx.now,
         sections=sections,  # type: ignore[arg-type]

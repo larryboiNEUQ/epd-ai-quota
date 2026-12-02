@@ -20,6 +20,7 @@ class PageContext:
     agy_bin: str | None = None
     codex_bin: str | None = None
     timeout_seconds: int = 30
+    provider_timeout_seconds: int | None = None
     prefetched: object | None = None
 
 

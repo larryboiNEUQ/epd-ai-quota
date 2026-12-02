@@ -56,6 +56,14 @@ class BadgeStyle(str, Enum):
     RED = "red"
 
 
+class FetchStatus(str, Enum):
+    """Outcome status of fetching quota sections across providers."""
+
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
 @dataclass(frozen=True)
 class QuotaRow:
     """Single quota window row rendered inside a provider card."""
@@ -78,6 +86,32 @@ class QuotaSection:
     badge: str = "AGY"
     badge_style: BadgeStyle = BadgeStyle.BLACK
     subtitle: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderFailure:
+    """Failure details recorded when a quota provider cannot supply valid data."""
+
+    provider: str
+    reason: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class QuotaFetchResult:
+    """Aggregated quota sections and per-provider failures from a fetch run."""
+
+    sections: tuple[QuotaSection, ...]
+    failures: tuple[ProviderFailure, ...] = ()
+
+    @property
+    def status(self) -> FetchStatus:
+        """Return COMPLETE when all providers succeeded, PARTIAL if some succeeded, else FAILED."""
+        if not self.failures:
+            return FetchStatus.COMPLETE
+        if self.sections:
+            return FetchStatus.PARTIAL
+        return FetchStatus.FAILED
 
 
 class BatteryKind(str, Enum):
@@ -267,6 +301,7 @@ class CliOptions:
     preview_only: bool = False
     config_path: str | None = None
     timeout_seconds: int = 30
+    provider_timeout_seconds: int | None = None
     list_pages: bool = False
     if_changed: bool = False
     force: bool = False

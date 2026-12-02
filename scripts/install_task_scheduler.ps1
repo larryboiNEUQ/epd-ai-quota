@@ -6,6 +6,7 @@ param(
     [string]$Image = "",
     [string]$TaskSuffix = "",
     [string]$EpdBin = "",
+    [string]$LogFile = "",
     [switch]$NoIfChanged,
     [switch]$Uninstall
 )
@@ -13,11 +14,16 @@ param(
 $ErrorActionPreference = "Stop"
 $TaskName = if ([string]::IsNullOrWhiteSpace($TaskSuffix)) { "EpdAiQuotaRefresh" } else { "EpdAiQuotaRefresh-$TaskSuffix" }
 $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RunnerScript = Join-Path $PSScriptRoot "run_scheduled_refresh.ps1"
 
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Write-Host "Removed Scheduled Task: $TaskName"
     exit 0
+}
+
+if (-not (Test-Path -LiteralPath $RunnerScript)) {
+    throw "Scheduled refresh runner script not found: $RunnerScript"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Page) -and -not [string]::IsNullOrWhiteSpace($Image)) {
@@ -48,27 +54,66 @@ if ([string]::IsNullOrWhiteSpace($EpdBin)) {
     }
 }
 
-$ArgParts = @("--device", "`"$Device`"")
+if ([string]::IsNullOrWhiteSpace($LogFile)) {
+    $LogFile = Join-Path $env:LOCALAPPDATA "epd-ai-quota\logs\$TaskName.log"
+}
+
+$PwshCmd = Get-Command "pwsh" -ErrorAction SilentlyContinue
+$ShellBin = if ($PwshCmd) {
+    $PwshCmd.Source
+} else {
+    $WinPsCmd = Get-Command "powershell.exe" -ErrorAction SilentlyContinue
+    if ($WinPsCmd) { $WinPsCmd.Source } else { "powershell.exe" }
+}
+
+function Format-CliToken {
+    param([string]$Value)
+    $escaped = $Value -replace '"', '\"'
+    return "`"$escaped`""
+}
+
+$ArgTokens = @("--device", (Format-CliToken $Device))
 if (-not [string]::IsNullOrWhiteSpace($Page)) {
-    $ArgParts += @("--page", "`"$Page`"")
+    $ArgTokens += @("--page", (Format-CliToken $Page))
 } elseif (-not [string]::IsNullOrWhiteSpace($Image)) {
-    $ArgParts += @("--image", "`"$Image`"")
+    $ArgTokens += @("--image", (Format-CliToken $Image))
 }
 if ($NoIfChanged) {
-    $ArgParts += "--no-if-changed"
+    $ArgTokens += "--no-if-changed"
 } else {
-    $ArgParts += "--if-changed"
+    $ArgTokens += "--if-changed"
 }
-$Arguments = $ArgParts -join " "
 
-$Action = New-ScheduledTaskAction -Execute $EpdBin -Argument $Arguments -WorkingDirectory $RepoDir
+$ActionArgParts = @(
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle", "Hidden",
+    "-ExecutionPolicy", "Bypass",
+    "-File", (Format-CliToken $RunnerScript),
+    "-Executable", (Format-CliToken $EpdBin),
+    "-WorkingDirectory", (Format-CliToken $RepoDir),
+    "-LogFile", (Format-CliToken $LogFile),
+    "-Arguments"
+) + $ArgTokens
+$ActionArguments = $ActionArgParts -join " "
+
+$Action = New-ScheduledTaskAction -Execute $ShellBin -Argument $ActionArguments -WorkingDirectory $RepoDir
 $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
     -RepetitionDuration ([TimeSpan]::FromDays(3650))
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+$Settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -Priority 4 `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
 Write-Host "Installed Scheduled Task '$TaskName'"
+Write-Host "  Shell:      $ShellBin"
+Write-Host "  Runner:     $RunnerScript"
 Write-Host "  Executable: $EpdBin"
-Write-Host "  Arguments:  $Arguments"
+Write-Host "  Arguments:  $($ArgTokens -join ' ')"
+Write-Host "  Log file:   $LogFile"
 Write-Host "  Interval:   every $IntervalMinutes minute(s)"

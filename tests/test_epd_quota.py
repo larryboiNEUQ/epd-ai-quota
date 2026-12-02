@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 import struct
+import subprocess
+import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +20,12 @@ from epd_ai_quota.ble import BleUploadError, build_set_time_packet, build_write_
 from epd_ai_quota.cli import main, parse_args
 from epd_ai_quota.config import ConfigError, load_config
 from epd_ai_quota.fetcher import (
+    DEFAULT_AGY_TIMEOUT_SECONDS,
+    DEFAULT_CODEX_TIMEOUT_SECONDS,
     QuotaFetchError,
+    fetch_all_sections,
+    fetch_antigravity,
+    fetch_codex,
     format_reset_date,
     parse_antigravity_usage_json,
     parse_codex_rate_limits_result,
@@ -29,9 +38,12 @@ from epd_ai_quota.models import (
     DashboardSnapshot,
     DynamicPageTarget,
     EpdProtocol,
+    FetchStatus,
     FirmwareDisplayMode,
     FirmwareModeTarget,
     ImageFit,
+    ProviderFailure,
+    QuotaFetchResult,
     QuotaRow,
     QuotaSection,
     RefreshPolicy,
@@ -407,6 +419,7 @@ def test_config_loading_and_cli_precedence(tmp_path: Path, monkeypatch: pytest.M
     opts = parse_args(["--config", str(cfg_file), "--preview-only"])
     assert opts.device_name == "NRF_EPD_WORK"
     assert opts.timeout_seconds == 45
+    assert opts.provider_timeout_seconds == 45
     assert isinstance(opts.target, DynamicPageTarget)
     assert opts.target.page_name == "ai-quota"
     assert opts.target.agy_bin == "/opt/bin/agy"
@@ -424,6 +437,7 @@ def test_config_loading_and_cli_precedence(tmp_path: Path, monkeypatch: pytest.M
     ])
     assert override.device_name == "NRF_EPD_HOME"
     assert override.timeout_seconds == 15
+    assert override.provider_timeout_seconds == 15
     assert isinstance(override.target, DynamicPageTarget)
     assert override.target.page_name == "quota"
     assert override.target.battery is not None
@@ -470,6 +484,7 @@ def test_cli_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert opts.preview_only is True
     assert opts.preview_path == "preview.png"
     assert opts.timeout_seconds == 30
+    assert opts.provider_timeout_seconds is None
     assert opts.if_changed is False
     assert opts.force is False
     assert RefreshPolicy() == RefreshPolicy(min_delta_pct=3, max_stale_seconds=0)
@@ -701,17 +716,20 @@ def test_cli_if_changed_end_to_end_quota_and_ble_failure(
 
     current_pct = {"gemini": 90}
 
-    def fake_fetch_all_sections(**kwargs: object) -> tuple[QuotaSection, ...]:
+    def fake_fetch_all_sections(**kwargs: object) -> QuotaFetchResult:
         del kwargs
-        return (
-            QuotaSection(
-                title="Gemini Models",
-                badge="AGY",
-                badge_style=BadgeStyle.BLACK,
-                rows=(
-                    QuotaRow(label="5小时", remaining_percent=current_pct["gemini"], reset_text="1h后"),
+        return QuotaFetchResult(
+            sections=(
+                QuotaSection(
+                    title="Gemini Models",
+                    badge="AGY",
+                    badge_style=BadgeStyle.BLACK,
+                    rows=(
+                        QuotaRow(label="5小时", remaining_percent=current_pct["gemini"], reset_text="1h后"),
+                    ),
                 ),
             ),
+            failures=(),
         )
 
     ble_calls: list[str] = []
@@ -839,3 +857,698 @@ def test_cli_if_changed_static_image(tmp_path: Path, monkeypatch: pytest.MonkeyP
     Image.new("RGB", (400, 300), COLOR_BLACK).save(img_path, format="PNG")
     assert main(["--image", str(img_path), "--if-changed", "--state-file", str(state_file)]) == 0
     assert len(ble_calls) == 2
+
+
+
+def _make_agy_payload(groups: list[dict[str, object]]) -> str:
+    return json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {"groups": groups},
+        },
+    })
+
+
+def _make_codex_payload(
+    *,
+    primary: dict[str, object] | None,
+    secondary: dict[str, object] | None = None,
+    plan_type: str = "plus",
+) -> str:
+    return json.dumps({
+        "id": 2,
+        "result": {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": primary,
+                "secondary": secondary,
+                "planType": plan_type,
+            }
+        },
+    })
+
+
+def test_antigravity_parser_rejects_malformed_and_preserves_genuine_zero() -> None:
+    bad_fractions: list[object] = [None, True, False, "0.5", "bad", -0.1, 1.01, float("nan"), float("inf"), float("-inf")]
+    for bad in bad_fractions:
+        bucket: dict[str, object] = {"window": "5h", "reset_time": "1970-01-01T00:00:00Z"}
+        if bad is not None:
+            bucket["remaining_fraction"] = bad
+        payload = _make_agy_payload([{"name": "Gemini Models", "buckets": [bucket]}])
+        with pytest.raises(QuotaFetchError):
+            parse_antigravity_usage_json(payload)
+
+    # Empty groups or group with 0 valid rows must fail closed
+    with pytest.raises(QuotaFetchError):
+        parse_antigravity_usage_json(_make_agy_payload([]))
+    with pytest.raises(QuotaFetchError):
+        parse_antigravity_usage_json(_make_agy_payload([{"name": "Gemini Models", "buckets": []}]))
+
+    # Genuine 0 and 0.0 must remain valid 0%
+    for zero_val in (0, 0.0):
+        payload = _make_agy_payload([
+            {
+                "name": "Gemini Models",
+                "buckets": [
+                    {"window": "5h", "remaining_fraction": zero_val, "reset_time": "2026-12-01T16:05:00Z"},
+                ],
+            }
+        ])
+        sections = parse_antigravity_usage_json(payload)
+        assert len(sections) == 1
+        assert sections[0].rows[0].remaining_percent == 0
+
+
+def test_codex_parser_rejects_malformed_and_preserves_genuine_zero() -> None:
+    # Legitimately absent optional window (secondary: None) is allowed
+    valid = _make_codex_payload(
+        primary={"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1796531220},
+        secondary=None,
+    )
+    section = parse_codex_rate_limits_result(valid)
+    assert len(section.rows) == 1
+    assert section.rows[0].remaining_percent == 0
+
+    # Malformed supplied window usage must raise QuotaFetchError
+    bad_used_values: list[object] = [None, True, False, "17", -1, 100.5, float("nan"), float("inf")]
+    for bad in bad_used_values:
+        primary: dict[str, object] = {"windowDurationMins": 10080}
+        if bad is not None:
+            primary["usedPercent"] = bad
+        with pytest.raises(QuotaFetchError):
+            parse_codex_rate_limits_result(_make_codex_payload(primary=primary))
+
+    # Malformed secondary window (non-dict or bad usedPercent) must also fail
+    with pytest.raises(QuotaFetchError):
+        parse_codex_rate_limits_result(
+            _make_codex_payload(
+                primary={"usedPercent": 20, "windowDurationMins": 10080},
+                secondary={"usedPercent": True, "windowDurationMins": 300},
+            )
+        )
+    with pytest.raises(QuotaFetchError):
+        parse_codex_rate_limits_result(_make_codex_payload(primary=None, secondary=None))
+
+
+def test_fetch_all_sections_aggregation_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    agy_sections = [
+        QuotaSection(
+            title="Gemini Models",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=85, reset_text="1h后"),),
+        ),
+        QuotaSection(
+            title="Claude & GPT",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=90, reset_text="2h后"),),
+        ),
+    ]
+    codex_section = QuotaSection(
+        title="Codex (Plus)",
+        badge="GPT",
+        badge_style=BadgeStyle.RED,
+        rows=(QuotaRow(label="周配额", remaining_percent=85, reset_text="4d后"),),
+    )
+
+    seen_timeouts: dict[str, int] = {}
+
+    def fake_resolve(name: str, cli_flag: str | None = None, env_key: str | None = None) -> str:
+        del cli_flag, env_key
+        return f"/fake/{name}"
+
+    def fake_agy(binary_path: str, timeout_seconds: int = DEFAULT_AGY_TIMEOUT_SECONDS) -> list[QuotaSection]:
+        del binary_path
+        seen_timeouts["agy"] = timeout_seconds
+        return list(agy_sections)
+
+    def fake_codex(binary_path: str, timeout_seconds: int = DEFAULT_CODEX_TIMEOUT_SECONDS) -> QuotaSection:
+        del binary_path
+        seen_timeouts["codex"] = timeout_seconds
+        return codex_section
+
+    monkeypatch.setattr("epd_ai_quota.fetcher.resolve_binary", fake_resolve)
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", fake_agy)
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_codex", fake_codex)
+
+    # Default timeouts: AGY=60, Codex=30; deterministic order AGY then Codex
+    complete = fetch_all_sections()
+    assert complete.status == FetchStatus.COMPLETE
+    assert complete.failures == ()
+    assert [s.title for s in complete.sections] == ["Gemini Models", "Claude & GPT", "Codex (Plus)"]
+    assert seen_timeouts == {"agy": 60, "codex": 30}
+    err_out = capsys.readouterr().err
+    assert "[fetch] agy ok" in err_out
+    assert "[fetch] codex ok" in err_out
+
+    # Explicit timeout overrides both providers
+    fetch_all_sections(timeout_seconds=12)
+    assert seen_timeouts == {"agy": 12, "codex": 12}
+
+    # Partial: AGY fails -> only Codex section, no fabricated 0% / 暂不可用 cards
+    def fail_agy(binary_path: str, timeout_seconds: int = DEFAULT_AGY_TIMEOUT_SECONDS) -> list[QuotaSection]:
+        del binary_path, timeout_seconds
+        raise QuotaFetchError("agy timed out after 60s", reason="timeout")
+
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", fail_agy)
+    partial_agy = fetch_all_sections()
+    assert partial_agy.status == FetchStatus.PARTIAL
+    assert [s.title for s in partial_agy.sections] == ["Codex (Plus)"]
+    assert partial_agy.failures == (
+        ProviderFailure(provider="agy", reason="timeout", detail="agy timed out after 60s"),
+    )
+    assert all(row.label != "状态" and row.reset_text != "暂不可用" for s in partial_agy.sections for row in s.rows)
+
+    # Partial: Codex fails -> only AGY sections
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", fake_agy)
+
+    def fail_codex(binary_path: str, timeout_seconds: int = DEFAULT_CODEX_TIMEOUT_SECONDS) -> QuotaSection:
+        del binary_path, timeout_seconds
+        raise QuotaFetchError("codex exited", reason="provider-error")
+
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_codex", fail_codex)
+    partial_codex = fetch_all_sections()
+    assert partial_codex.status == FetchStatus.PARTIAL
+    assert [s.title for s in partial_codex.sections] == ["Gemini Models", "Claude & GPT"]
+    assert partial_codex.failures == (
+        ProviderFailure(provider="codex", reason="provider-error", detail="codex exited"),
+    )
+
+    # Total failure
+    monkeypatch.setattr("epd_ai_quota.fetcher.fetch_antigravity", fail_agy)
+    failed = fetch_all_sections()
+    assert failed.status == FetchStatus.FAILED
+    assert failed.sections == ()
+    assert [f.provider for f in failed.failures] == ["agy", "codex"]
+
+
+def _healthy_85_state(device: str = "NRF_EPD_7836", date_key: str | None = None) -> RefreshState:
+    return RefreshState(
+        device=device,
+        target="page:quota",
+        updated_at=datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp(),
+        date_key=date_key or datetime.now().astimezone().date().isoformat(),
+        items=[
+            {"title": "Gemini Models", "label": "5小时", "remaining_percent": 85},
+            {"title": "Claude & GPT", "label": "5小时", "remaining_percent": 85},
+            {"title": "Codex (Plus)", "label": "周配额", "remaining_percent": 85},
+        ],
+    )
+
+
+def _complete_sections(pct: int) -> tuple[QuotaSection, ...]:
+    return (
+        QuotaSection(
+            title="Gemini Models",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=pct, reset_text="1h后"),),
+        ),
+        QuotaSection(
+            title="Claude & GPT",
+            badge="AGY",
+            badge_style=BadgeStyle.BLACK,
+            rows=(QuotaRow(label="5小时", remaining_percent=pct, reset_text="2h后"),),
+        ),
+        QuotaSection(
+            title="Codex (Plus)",
+            badge="GPT",
+            badge_style=BadgeStyle.RED,
+            rows=(QuotaRow(label="周配额", remaining_percent=pct, reset_text="4d后"),),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["partial-agy", "partial-codex", "total"],
+)
+@pytest.mark.parametrize(
+    "cli_flags,state_mode",
+    [
+        (["--if-changed"], "same-day"),
+        (["--if-changed", "--force"], "same-day"),
+        (["--no-if-changed"], "same-day"),
+        (["--if-changed"], "new-day"),
+        (["--if-changed"], "missing"),
+    ],
+)
+def test_cli_failure_preserves_state_and_skips_ble_and_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure_mode: str,
+    cli_flags: list[str],
+    state_mode: str,
+) -> None:
+    state_file = tmp_path / "state.json"
+    preview_file = tmp_path / "preview.png"
+    original_preview_bytes = b"ORIGINAL-PREVIEW-BYTES"
+    preview_file.write_bytes(original_preview_bytes)
+
+    original_state_bytes: bytes | None = None
+    if state_mode != "missing":
+        date_key = (
+            (datetime.now().astimezone().date() - timedelta(days=1)).isoformat()
+            if state_mode == "new-day"
+            else datetime.now().astimezone().date().isoformat()
+        )
+        save_refresh_state(state_file, _healthy_85_state(date_key=date_key))
+        original_state_bytes = state_file.read_bytes()
+
+    sections = _complete_sections(85)
+
+    def fake_fetch_all_sections(**kwargs: object) -> QuotaFetchResult:
+        del kwargs
+        if failure_mode == "partial-agy":
+            return QuotaFetchResult(
+                sections=(sections[2],),
+                failures=(ProviderFailure("agy", "timeout", "agy timed out after 60s"),),
+            )
+        if failure_mode == "partial-codex":
+            return QuotaFetchResult(
+                sections=sections[:2],
+                failures=(ProviderFailure("codex", "timeout", "codex timed out after 30s"),),
+            )
+        return QuotaFetchResult(
+            sections=(),
+            failures=(
+                ProviderFailure("agy", "timeout", "agy timed out after 60s"),
+                ProviderFailure("codex", "provider-error", "codex failed"),
+            ),
+        )
+
+    ble_calls: list[str] = []
+
+    async def fake_upload(**kwargs: object) -> None:
+        ble_calls.append(str(kwargs.get("device_name")))
+
+    monkeypatch.setattr("epd_ai_quota.pages.quota.fetch_all_sections", fake_fetch_all_sections)
+    monkeypatch.setattr("epd_ai_quota.cli.upload_image_over_ble", fake_upload)
+
+    rc = main(["--page", "quota", "--state-file", str(state_file), *cli_flags])
+    assert rc == 1
+    assert ble_calls == []
+    assert "display and state preserved." in capsys.readouterr().err
+
+    if state_mode == "missing":
+        assert not state_file.exists()
+    else:
+        assert state_file.read_bytes() == original_state_bytes
+
+    # --preview-only on fetch failure must also leave existing preview untouched
+    rc_preview = main([
+        "--page",
+        "quota",
+        "--preview-only",
+        "--preview",
+        str(preview_file),
+        "--state-file",
+        str(state_file),
+    ])
+    assert rc_preview == 1
+    assert ble_calls == []
+    assert preview_file.read_bytes() == original_preview_bytes
+
+
+def test_cli_recovery_from_poisoned_zero_state_and_genuine_zero_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_file = tmp_path / "state.json"
+    poisoned_state = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:quota",
+        updated_at=datetime.now().astimezone().timestamp(),
+        date_key=datetime.now().astimezone().date().isoformat(),
+        items=[
+            {"title": "Gemini Models", "label": "状态", "remaining_percent": 0},
+            {"title": "Claude & GPT", "label": "状态", "remaining_percent": 0},
+            {"title": "Codex", "label": "状态", "remaining_percent": 0},
+        ],
+    )
+    save_refresh_state(state_file, poisoned_state)
+    poisoned_bytes = state_file.read_bytes()
+
+    current_pct = {"val": 85}
+    ble_should_fail = {"fail": True}
+    ble_calls: list[str] = []
+
+    def fake_fetch_all_sections(**kwargs: object) -> QuotaFetchResult:
+        del kwargs
+        return QuotaFetchResult(sections=_complete_sections(current_pct["val"]), failures=())
+
+    async def fake_upload(
+        *,
+        device_name: str,
+        image_provider: object,
+        timeout_seconds: int = 30,
+    ) -> None:
+        del timeout_seconds
+        ble_calls.append(device_name)
+        if ble_should_fail["fail"]:
+            raise BleUploadError("ble down")
+        provider = image_provider  # type: ignore[assignment]
+        provider(-60, None)
+
+    monkeypatch.setattr("epd_ai_quota.pages.quota.fetch_all_sections", fake_fetch_all_sections)
+    monkeypatch.setattr("epd_ai_quota.cli.upload_image_over_ble", fake_upload)
+
+    # If BLE fails during recovery, poisoned state stays until upload succeeds
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 1
+    assert len(ble_calls) == 1
+    assert state_file.read_bytes() == poisoned_bytes
+
+    # Once BLE succeeds, poisoned state triggers structure-changed refresh and recovers to 85%
+    ble_should_fail["fail"] = False
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 2
+    recovered = load_refresh_state(state_file)
+    assert recovered is not None
+    assert [item["remaining_percent"] for item in recovered.items] == [85, 85, 85]
+
+    # Genuine 85% -> 0% transition (complete fetch) refreshes and saves 0%
+    current_pct["val"] = 0
+    assert main(["--page", "quota", "--if-changed", "--state-file", str(state_file)]) == 0
+    assert len(ble_calls) == 3
+    zeroed = load_refresh_state(state_file)
+    assert zeroed is not None
+    assert [item["remaining_percent"] for item in zeroed.items] == [0, 0, 0]
+
+
+def _is_pid_alive_win32(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(0x00101000, False, pid)
+    if not handle:
+        return False
+    try:
+        return int(kernel32.WaitForSingleObject(handle, 0)) == 0x00000102
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _assert_pids_terminated_win32(pids: list[int], timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(not _is_pid_alive_win32(pid) for pid in pids):
+            return
+        time.sleep(0.05)
+    still_alive = [pid for pid in pids if _is_pid_alive_win32(pid)]
+    assert still_alive == [], f"Expected process tree PIDs to be terminated, still alive: {still_alive}"
+
+
+def _write_python_cmd_shim(tmp_path: Path, name: str, script_body: str) -> Path:
+    py_script = tmp_path / f"{name}.py"
+    py_script.write_text(script_body, encoding="utf-8")
+    shim = tmp_path / f"{name}.cmd"
+    shim.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8")
+    return shim
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object process-tree integration tests")
+def test_windows_process_tree_timeout_kills_grandchild_and_large_stderr(tmp_path: Path) -> None:
+    agy_pids = tmp_path / "agy_pids.txt"
+    agy_shim = _write_python_cmd_shim(
+        tmp_path,
+        "agy_hang",
+        f"""
+import os, subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import sys, time; sys.stderr.write('E' * 70000); sys.stderr.flush(); time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    close_fds=False,
+)
+Path({str(agy_pids)!r}).write_text(f"{{os.getpid()}}\\n{{child.pid}}\\n", encoding="utf-8")
+child.wait()
+""",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(QuotaFetchError) as agy_exc:
+        fetch_antigravity(str(agy_shim), timeout_seconds=1)
+    assert time.monotonic() - t0 < 5.0
+    assert agy_exc.value.reason == "timeout"
+    _assert_pids_terminated_win32([int(p) for p in agy_pids.read_text(encoding="utf-8").splitlines() if p])
+
+    codex_pids = tmp_path / "codex_pids.txt"
+    codex_shim = _write_python_cmd_shim(
+        tmp_path,
+        "codex_hang",
+        f"""
+import os, subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import sys, time; sys.stderr.write('X' * 80000); sys.stderr.flush(); time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    close_fds=False,
+)
+Path({str(codex_pids)!r}).write_text(f"{{os.getpid()}}\\n{{child.pid}}\\n", encoding="utf-8")
+child.wait()
+""",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(QuotaFetchError) as codex_exc:
+        fetch_codex(str(codex_shim), timeout_seconds=1)
+    assert time.monotonic() - t0 < 5.0
+    assert codex_exc.value.reason == "timeout"
+    _assert_pids_terminated_win32([int(p) for p in codex_pids.read_text(encoding="utf-8").splitlines() if p])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object process-tree integration tests")
+def test_windows_early_exiting_wrapper_kills_grandchild(tmp_path: Path) -> None:
+    # Early-exiting wrapper leaving grandchild holding stdout/stderr open and sleeping 30s
+    agy_pids = tmp_path / "agy_early_pids.txt"
+    agy_shim = _write_python_cmd_shim(
+        tmp_path,
+        "agy_early",
+        f"""
+import subprocess, sys
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    close_fds=False,
+)
+Path({str(agy_pids)!r}).write_text(str(child.pid), encoding="utf-8")
+sys.exit(0)
+""",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(QuotaFetchError):
+        fetch_antigravity(str(agy_shim), timeout_seconds=1)
+    assert time.monotonic() - t0 < 5.0
+    _assert_pids_terminated_win32([int(agy_pids.read_text(encoding="utf-8").strip())])
+
+    codex_pids = tmp_path / "codex_early_pids.txt"
+    codex_shim = _write_python_cmd_shim(
+        tmp_path,
+        "codex_early",
+        f"""
+import subprocess, sys
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    close_fds=False,
+)
+Path({str(codex_pids)!r}).write_text(str(child.pid), encoding="utf-8")
+sys.exit(0)
+""",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(QuotaFetchError) as exc:
+        fetch_codex(str(codex_shim), timeout_seconds=1)
+    assert time.monotonic() - t0 < 5.0
+    assert exc.value.reason == "timeout"
+    _assert_pids_terminated_win32([int(codex_pids.read_text(encoding="utf-8").strip())])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object process-tree integration tests")
+def test_windows_codex_early_response_kills_sleeping_server_and_grandchild(tmp_path: Path) -> None:
+    pids_file = tmp_path / "codex_ok_pids.txt"
+    payload = _make_codex_payload(
+        primary={"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1796531220},
+    )
+    shim = _write_python_cmd_shim(
+        tmp_path,
+        "codex_ok_sleep",
+        f"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    close_fds=False,
+)
+Path({str(pids_file)!r}).write_text(f"{{os.getpid()}}\\n{{child.pid}}\\n", encoding="utf-8")
+for raw in iter(sys.stdin.readline, ""):
+    obj = json.loads(raw)
+    if obj.get("id") == 2:
+        sys.stdout.write({payload!r} + "\\n")
+        sys.stdout.flush()
+        break
+time.sleep(30)
+""",
+    )
+
+    t0 = time.monotonic()
+    section = fetch_codex(str(shim), timeout_seconds=2)
+    assert time.monotonic() - t0 < 5.0
+    assert section.rows[0].remaining_percent == 75
+    _assert_pids_terminated_win32([int(p) for p in pids_file.read_text(encoding="utf-8").splitlines() if p])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scheduler runner smoke test")
+def test_scheduled_refresh_runner_smoke_with_spaces_and_rotation(tmp_path: Path) -> None:
+    shells = [p for p in (shutil.which("pwsh"), shutil.which("powershell.exe")) if p]
+    assert shells
+
+    runner = Path(__file__).resolve().parents[1] / "scripts" / "run_scheduled_refresh.ps1"
+    work_dir = tmp_path / "work dir with spaces"
+    work_dir.mkdir()
+    log_dir = tmp_path / "log dir with spaces"
+    log_file = log_dir / "sched.log"
+
+    fixture_py = work_dir / "echo tool.py"
+    fixture_py.write_text(
+        "\n".join([
+            "import os, sys",
+            "print('STDOUT_OK:' + os.getcwd())",
+            "print('ARGS:' + '|'.join(sys.argv[1:]))",
+            "print('STDERR_OK', file=sys.stderr)",
+            "rc = int(os.environ.get('FIXTURE_EXIT', '0'))",
+            "sys.exit(rc)",
+        ]),
+        encoding="utf-8",
+    )
+    shim_cmd = work_dir / "run tool.cmd"
+    shim_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{fixture_py}" %*\r\n', encoding="utf-8")
+
+    for idx, shell_exe in enumerate(shells):
+        host_log = log_dir / f"host_{idx}.log"
+        base_cmd = [
+            shell_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(runner),
+            "-Executable",
+            str(shim_cmd),
+            "-WorkingDirectory",
+            str(work_dir),
+            "-LogFile",
+            str(host_log),
+            "-Arguments",
+            "--device",
+            "NRF_EPD_7836",
+            "--if-changed",
+        ]
+
+        ok_res = subprocess.run(base_cmd, capture_output=True, text=True, env={**os.environ, "FIXTURE_EXIT": "0"})
+        assert ok_res.returncode == 0
+        log_text = host_log.read_text(encoding="utf-8-sig")
+        assert "START " in log_text
+        assert f"STDOUT_OK:{work_dir}".lower() in log_text.lower()
+        assert "ARGS:--device|NRF_EPD_7836|--if-changed" in log_text
+        assert "STDERR_OK" in log_text
+        assert "END exit=0 elapsed=" in log_text
+
+        fail_res = subprocess.run(base_cmd, capture_output=True, text=True, env={**os.environ, "FIXTURE_EXIT": "1"})
+        assert fail_res.returncode == 1
+        assert "END exit=1 elapsed=" in host_log.read_text(encoding="utf-8-sig")
+
+    # Relative -LogFile and invalid -WorkingDirectory must still log START + LAUNCH_ERROR + END exit=1 in one file
+    rel_dir = tmp_path / "caller cwd"
+    rel_dir.mkdir()
+    bad_wd_res = subprocess.run(
+        [
+            shells[0],
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(runner),
+            "-Executable",
+            str(shim_cmd),
+            "-WorkingDirectory",
+            str(tmp_path / "does not exist"),
+            "-LogFile",
+            "relative.log",
+            "-Arguments",
+            "--device",
+            "NRF_EPD_7836",
+        ],
+        cwd=str(rel_dir),
+        capture_output=True,
+        text=True,
+    )
+    assert bad_wd_res.returncode == 1
+    rel_log_text = (rel_dir / "relative.log").read_text(encoding="utf-8-sig")
+    assert "START " in rel_log_text
+    assert "LAUNCH_ERROR" in rel_log_text
+    assert "END exit=1 elapsed=" in rel_log_text
+    assert not (work_dir / "relative.log").exists()
+
+    # Log rotation when > 1 MiB
+    log_file.write_bytes(b"X" * (1048576 + 128))
+    rot_res = subprocess.run(
+        [
+            shells[0],
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(runner),
+            "-Executable",
+            str(shim_cmd),
+            "-WorkingDirectory",
+            str(work_dir),
+            "-LogFile",
+            str(log_file),
+            "-Arguments",
+            "--device",
+            "NRF_EPD_7836",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "FIXTURE_EXIT": "0"},
+    )
+    assert rot_res.returncode == 0
+    rotated = Path(f"{log_file}.1")
+    assert rotated.is_file()
+    assert rotated.stat().st_size > 1048576
+    assert log_file.stat().st_size < 1048576
