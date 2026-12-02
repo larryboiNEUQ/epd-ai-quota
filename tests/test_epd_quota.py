@@ -1573,6 +1573,99 @@ def test_scheduled_refresh_runner_smoke_with_spaces_and_rotation(tmp_path: Path)
     assert log_file.stat().st_size < 1048576
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows pythonw scheduler runner smoke test")
+def test_pythonw_scheduled_refresh_runner_smoke_with_spaces_and_rotation(tmp_path: Path) -> None:
+    pythonw_candidate = Path(sys.executable).with_name("pythonw.exe")
+    pythonw_exe = str(pythonw_candidate if pythonw_candidate.is_file() else sys.executable)
+
+    runner = Path(__file__).resolve().parents[1] / "scripts" / "run_scheduled_refresh.py"
+    work_dir = tmp_path / "work dir with spaces"
+    work_dir.mkdir()
+    log_dir = tmp_path / "log dir with spaces"
+    log_file = log_dir / "sched.log"
+
+    fixture_py = work_dir / "echo tool.py"
+    fixture_py.write_text(
+        "\n".join([
+            "import os, sys",
+            "print('STDOUT_OK:' + os.getcwd())",
+            "print('ARGS:' + '|'.join(sys.argv[1:]))",
+            "print('STDERR_OK', file=sys.stderr)",
+            "rc = int(os.environ.get('FIXTURE_EXIT', '0'))",
+            "sys.exit(rc)",
+        ]),
+        encoding="utf-8",
+    )
+    shim_cmd = work_dir / "run tool.cmd"
+    shim_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{fixture_py}" %*\r\n', encoding="utf-8")
+
+    base_cmd = [
+        pythonw_exe,
+        str(runner),
+        "--executable",
+        str(shim_cmd),
+        "--working-dir",
+        str(work_dir),
+        "--log-file",
+        str(log_file),
+        "--",
+        "--device",
+        "NRF_EPD_7836",
+        "--if-changed",
+    ]
+
+    ok_res = subprocess.run(base_cmd, capture_output=True, text=True, env={**os.environ, "FIXTURE_EXIT": "0"})
+    assert ok_res.returncode == 0
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "START " in log_text
+    assert f"STDOUT_OK:{work_dir}".lower() in log_text.lower()
+    assert "ARGS:--device|NRF_EPD_7836|--if-changed" in log_text
+    assert "STDERR_OK" in log_text
+    assert "END exit=0 elapsed=" in log_text
+
+    fail_res = subprocess.run(base_cmd, capture_output=True, text=True, env={**os.environ, "FIXTURE_EXIT": "1"})
+    assert fail_res.returncode == 1
+    assert "END exit=1 elapsed=" in log_file.read_text(encoding="utf-8")
+
+    # Relative --log-file and invalid --working-dir must still log START + LAUNCH_ERROR + END exit=1 in one file
+    rel_dir = tmp_path / "caller cwd"
+    rel_dir.mkdir()
+    bad_wd_res = subprocess.run(
+        [
+            pythonw_exe,
+            str(runner),
+            "--executable",
+            str(shim_cmd),
+            "--working-dir",
+            str(tmp_path / "does not exist"),
+            "--log-file",
+            "relative.log",
+            "--",
+            "--device",
+            "NRF_EPD_7836",
+            "--if-changed",
+        ],
+        cwd=str(rel_dir),
+        capture_output=True,
+        text=True,
+    )
+    assert bad_wd_res.returncode == 1
+    rel_log_text = (rel_dir / "relative.log").read_text(encoding="utf-8")
+    assert "START " in rel_log_text
+    assert "LAUNCH_ERROR" in rel_log_text
+    assert "END exit=1 elapsed=" in rel_log_text
+    assert not (work_dir / "relative.log").exists()
+
+    # Log rotation when > 1 MiB
+    log_file.write_bytes(b"X" * (1048576 + 128))
+    rot_res = subprocess.run(base_cmd, capture_output=True, text=True, env={**os.environ, "FIXTURE_EXIT": "0"})
+    assert rot_res.returncode == 0
+    rotated = Path(f"{log_file}.1")
+    assert rotated.is_file()
+    assert rotated.stat().st_size > 1048576
+    assert log_file.stat().st_size < 1048576
+
+
 def _write_cursor_state_db(
     db_path: Path,
     *,
