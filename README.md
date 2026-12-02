@@ -41,7 +41,7 @@ epd-screen --page work --preview-only --preview preview-work.png
 epd-quota --device NRF_EPD_7836
 ```
 
-`ai-quota` 为 `quota` 的别名；`work`（别名 `cursor`、`work-quota`）在保留 AGY `Gemini Models` 与 `Codex` 的同时将 `Claude & GPT` 替换为本地 Cursor Enterprise 月度美元消费额度；未指定目标参数时默认运行配置文件中的 `default_page`（未配置则为 `quota`）。
+`ai-quota` 为 `quota` 的别名；`work`（别名 `cursor`、`work-quota`）在保留 AGY `Gemini Models` 与 `Codex` 的同时将 `Claude & GPT` 替换为本地 Cursor Enterprise 月度美元消费与按剩余工作日动态均摊的今日额度；未指定目标参数时默认运行配置文件中的 `default_page`（未配置则为 `quota`）。
 
 ### 2. 静态图片模式（`--image`）
 

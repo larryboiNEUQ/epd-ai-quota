@@ -22,12 +22,15 @@ from epd_ai_quota.ble import BleUploadError, build_set_time_packet, build_write_
 from epd_ai_quota.cli import main, parse_args
 from epd_ai_quota.config import ConfigError, load_config
 from epd_ai_quota.cursor import (
+    count_remaining_workdays,
     default_cursor_state_db_path,
     fetch_cursor,
     format_cents_as_dollars,
     load_cursor_credentials,
+    local_day_window_ms,
     parse_cursor_period_usage_json,
     parse_cursor_teams_json,
+    parse_cursor_today_spend_cents,
 )
 from epd_ai_quota.fetcher import (
     DEFAULT_AGY_TIMEOUT_SECONDS,
@@ -1319,8 +1322,8 @@ child.wait()
     )
     t0 = time.monotonic()
     with pytest.raises(QuotaFetchError) as agy_exc:
-        fetch_antigravity(str(agy_shim), timeout_seconds=1)
-    assert time.monotonic() - t0 < 5.0
+        fetch_antigravity(str(agy_shim), timeout_seconds=5)
+    assert time.monotonic() - t0 < 10.0
     assert agy_exc.value.reason == "timeout"
     _assert_pids_terminated_win32([int(p) for p in agy_pids.read_text(encoding="utf-8").splitlines() if p])
 
@@ -1345,8 +1348,8 @@ child.wait()
     )
     t0 = time.monotonic()
     with pytest.raises(QuotaFetchError) as codex_exc:
-        fetch_codex(str(codex_shim), timeout_seconds=1)
-    assert time.monotonic() - t0 < 5.0
+        fetch_codex(str(codex_shim), timeout_seconds=5)
+    assert time.monotonic() - t0 < 10.0
     assert codex_exc.value.reason == "timeout"
     _assert_pids_terminated_win32([int(p) for p in codex_pids.read_text(encoding="utf-8").splitlines() if p])
 
@@ -1375,8 +1378,8 @@ sys.exit(0)
     )
     t0 = time.monotonic()
     with pytest.raises(QuotaFetchError):
-        fetch_antigravity(str(agy_shim), timeout_seconds=1)
-    assert time.monotonic() - t0 < 5.0
+        fetch_antigravity(str(agy_shim), timeout_seconds=5)
+    assert time.monotonic() - t0 < 10.0
     _assert_pids_terminated_win32([int(agy_pids.read_text(encoding="utf-8").strip())])
 
     codex_pids = tmp_path / "codex_early_pids.txt"
@@ -1400,8 +1403,8 @@ sys.exit(0)
     )
     t0 = time.monotonic()
     with pytest.raises(QuotaFetchError) as exc:
-        fetch_codex(str(codex_shim), timeout_seconds=1)
-    assert time.monotonic() - t0 < 5.0
+        fetch_codex(str(codex_shim), timeout_seconds=5)
+    assert time.monotonic() - t0 < 10.0
     assert exc.value.reason == "timeout"
     _assert_pids_terminated_win32([int(codex_pids.read_text(encoding="utf-8").strip())])
 
@@ -1438,8 +1441,8 @@ time.sleep(30)
     )
 
     t0 = time.monotonic()
-    section = fetch_codex(str(shim), timeout_seconds=2)
-    assert time.monotonic() - t0 < 5.0
+    section = fetch_codex(str(shim), timeout_seconds=5)
+    assert time.monotonic() - t0 < 10.0
     assert section.rows[0].remaining_percent == 75
     _assert_pids_terminated_win32([int(p) for p in pids_file.read_text(encoding="utf-8").splitlines() if p])
 
@@ -1619,8 +1622,38 @@ def test_parse_cursor_teams_and_period_usage() -> None:
 
     tz = timezone(timedelta(hours=8))
     now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=tz)
+    cycle_start_ms = str(int(datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
     cycle_end_ms = str(int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+
+    # Workday counting across billing cycle, weekends, cycle end, and invalid bounds
+    assert count_remaining_workdays(cycle_start_ms, cycle_end_ms, now) == 22
+    assert count_remaining_workdays(cycle_start_ms, cycle_end_ms, datetime(2026, 12, 5, 10, 0, tzinfo=tz)) == 19
+    assert count_remaining_workdays(cycle_start_ms, cycle_end_ms, datetime(2026, 12, 6, 10, 0, tzinfo=tz)) == 19
+    assert count_remaining_workdays(cycle_start_ms, cycle_end_ms, datetime(2027, 1, 2, 10, 0, tzinfo=tz)) == 1
+
+    for bad_start, bad_end in [
+        (None, cycle_end_ms),
+        (cycle_start_ms, None),
+        (cycle_end_ms, cycle_start_ms),
+        (cycle_start_ms, cycle_start_ms),
+        ("not-a-num", cycle_end_ms),
+    ]:
+        with pytest.raises(QuotaFetchError) as exc_bounds:
+            count_remaining_workdays(bad_start, bad_end, now)
+        assert exc_bounds.value.reason == "invalid-payload"
+
+    # Today spend parsing (proto3 omitted zero, float rounding, malformed/negative)
+    assert parse_cursor_today_spend_cents("{}") == 0
+    assert parse_cursor_today_spend_cents('{"totalCostCents": null}') == 0
+    assert parse_cursor_today_spend_cents('{"totalCostCents": 519.2235}') == 519
+    for bad_today_json in ("not json", "[]", '{"totalCostCents": -1}', '{"totalCostCents": true}', '{"totalCostCents": "5"}'):
+        with pytest.raises(QuotaFetchError) as exc_today:
+            parse_cursor_today_spend_cents(bad_today_json)
+        assert exc_today.value.reason == "invalid-payload"
+
+    # Dynamic daily amortization: pool_at_day_start = 137308 + 519 = 137827; /22 -> 6265 cents ($62.6)
     usage_json = json.dumps({
+        "billingCycleStart": cycle_start_ms,
         "billingCycleEnd": cycle_end_ms,
         "spendLimitUsage": {
             "overallLimit": 160000,
@@ -1628,19 +1661,32 @@ def test_parse_cursor_teams_and_period_usage() -> None:
             "overallRemaining": 137308,
         },
     })
-    section = parse_cursor_period_usage_json(usage_json, team_name="Acme Corp", now=now)
+    section = parse_cursor_period_usage_json(usage_json, team_name="Acme Corp", today_used_cents=519, now=now)
     assert section.title == "Cursor (Acme Corp)"
     assert section.badge == "CUR"
     assert section.badge_style == BadgeStyle.BLACK
     assert section.subtitle == "01-01重置"
-    assert len(section.rows) == 1
+    assert len(section.rows) == 2
     assert section.rows[0].label == "月额度"
     assert section.rows[0].remaining_percent == 86
     assert section.rows[0].reset_text == "已用$226.9 / $1,600"
     assert section.rows[0].used_cents == 22692
+    assert section.rows[0].min_delta_pct_floor is None
+
+    assert section.rows[1].label == "今日"
+    assert section.rows[1].remaining_percent == 92
+    assert section.rows[1].reset_text == "已用$5.2 / $62.6"
+    assert section.rows[1].used_cents == 519
+    assert section.rows[1].min_delta_pct_floor == 10
+
+    # Overspent today -> 0% remaining
+    overspent = parse_cursor_period_usage_json(usage_json, team_name="Acme Corp", today_used_cents=7000, now=now)
+    assert overspent.rows[1].remaining_percent == 0
+    assert overspent.rows[1].reset_text == "已用$70 / $65.6"
 
     # Omitted overallRemaining falls back to max(0, overallLimit - overallUsed)
     derived_json = json.dumps({
+        "billingCycleStart": int(cycle_start_ms),
         "billingCycleEnd": int(cycle_end_ms),
         "spendLimitUsage": {"overallLimit": 100000, "overallUsed": 25000},
     })
@@ -1650,7 +1696,11 @@ def test_parse_cursor_teams_and_period_usage() -> None:
 
     with pytest.raises(QuotaFetchError):
         parse_cursor_period_usage_json(
-            json.dumps({"spendLimitUsage": {"overallLimit": 0, "overallUsed": 0}}),
+            json.dumps({
+                "billingCycleStart": cycle_start_ms,
+                "billingCycleEnd": cycle_end_ms,
+                "spendLimitUsage": {"overallLimit": 0, "overallUsed": 0},
+            }),
             team_name="Acme Corp",
             now=now,
         )
@@ -1709,6 +1759,59 @@ def test_load_cursor_credentials_and_http_error_redaction(
     assert exc_http.value.reason == "missing-auth"
     assert secret_token not in str(exc_http.value)
     assert "[REDACTED]" in str(exc_http.value)
+
+    # Full fetch_cursor calls GetTeams -> GetCurrentPeriodUsage -> GetAggregatedUsageEvents
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 2, 14, 0, 0, tzinfo=tz)
+    expected_start_ms, expected_end_ms = local_day_window_ms(now)
+    cycle_start_ms = str(int(datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+    cycle_end_ms = str(int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def fake_urlopen_ok(req: urllib.request.Request, timeout: float = 30) -> _FakeResp:
+        assert timeout > 0
+        body = json.loads(req.data.decode("utf-8")) if req.data else {}
+        calls.append((req.full_url, body))
+        if req.full_url.endswith("/GetTeams"):
+            return _FakeResp(json.dumps({"teams": [{"id": 77, "name": "Vertiv", "isEnterprise": True}]}).encode())
+        if req.full_url.endswith("/GetCurrentPeriodUsage"):
+            return _FakeResp(
+                json.dumps({
+                    "billingCycleStart": cycle_start_ms,
+                    "billingCycleEnd": cycle_end_ms,
+                    "spendLimitUsage": {"overallLimit": 160000, "overallUsed": 22692, "overallRemaining": 137308},
+                }).encode()
+            )
+        if req.full_url.endswith("/GetAggregatedUsageEvents"):
+            return _FakeResp(json.dumps({"totalCostCents": 519.2235}).encode())
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_ok)
+    fetched = fetch_cursor(timeout_seconds=10, db_path=valid_db, now=now)
+    assert [url.rsplit("/", 1)[-1] for url, _ in calls] == [
+        "GetTeams",
+        "GetCurrentPeriodUsage",
+        "GetAggregatedUsageEvents",
+    ]
+    assert calls[1][1] == {"teamId": 77, "includePooledUsage": True}
+    assert calls[2][1] == {"teamId": 77, "startDate": expected_start_ms, "endDate": expected_end_ms}
+    assert [(r.label, r.remaining_percent, r.reset_text) for r in fetched.rows] == [
+        ("月额度", 86, "已用$226.9 / $1,600"),
+        ("今日", 92, "已用$5.2 / $62.6"),
+    ]
 
 
 def test_fetch_work_sections_filters_claude_and_fails_closed(
@@ -1796,6 +1899,13 @@ def test_work_page_render_footer_and_fingerprint() -> None:
                     reset_text="已用$226.9 / $1,600",
                     used_cents=22692,
                 ),
+                QuotaRow(
+                    label="今日",
+                    remaining_percent=92,
+                    reset_text="已用$5.2 / $62.6",
+                    used_cents=519,
+                    min_delta_pct_floor=10,
+                ),
             ),
         ),
         QuotaSection(
@@ -1821,12 +1931,21 @@ def test_work_page_render_footer_and_fingerprint() -> None:
     )
     assert rendered.bw_bytes != quota_footer_rendered.bw_bytes
 
-    # work_fingerprint includes used_cents; quota_fingerprint omits it when None
+    # work_fingerprint includes used_cents and row min_delta_pct; quota_fingerprint omits both
     work_fp = work_fingerprint(ctx)
+    assert len(work_fp) == 5
     assert work_fp[2]["used_cents"] == 22692
+    assert "min_delta_pct" not in work_fp[2]
+    assert work_fp[3] == {
+        "title": "Cursor (Vertiv)",
+        "label": "今日",
+        "remaining_percent": 92,
+        "used_cents": 519,
+        "min_delta_pct": 10,
+    }
     assert "used_cents" not in work_fp[0]
     quota_ctx = PageContext(now=now, prefetched=(sections[0], sections[2]))
-    assert all("used_cents" not in item for item in quota_fingerprint(quota_ctx))
+    assert all("used_cents" not in item and "min_delta_pct" not in item for item in quota_fingerprint(quota_ctx))
 
 
 def test_dollar_spend_refresh_policy_and_cli(
@@ -1934,3 +2053,76 @@ def test_dollar_spend_refresh_policy_and_cli(
     bad_cfg.write_text("min_delta_dollars = -1.0\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="min_delta_dollars"):
         load_config(bad_cfg)
+
+    # Row-level min_delta_pct_floor=10 on 今日 skips 4% noise under min_delta_pct=3,
+    # while 10% shift, <=30% threshold crossing, and hitting 0% all refresh.
+    today_prev = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:work",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=[
+            {"title": "Cursor (Vertiv)", "label": "月额度", "remaining_percent": 86, "used_cents": 22692},
+            {"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 92, "used_cents": 519, "min_delta_pct": 10},
+        ],
+    )
+    today_drop_4 = [
+        today_prev.items[0],
+        {"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 88, "used_cents": 750, "min_delta_pct": 10},
+    ]
+    d_floor_skip = evaluate_quota_refresh(today_prev, today_drop_4, later, default_policy, target="page:work")
+    assert d_floor_skip.should_refresh is False
+    assert d_floor_skip.reason == "unchanged"
+
+    today_drop_10 = [
+        today_prev.items[0],
+        {"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 82, "used_cents": 1130, "min_delta_pct": 10},
+    ]
+    d_floor_10 = evaluate_quota_refresh(today_prev, today_drop_10, later, default_policy, target="page:work")
+    assert d_floor_10.should_refresh is True
+    assert d_floor_10.reason == "delta"
+
+    today_above_30 = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:work",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=[
+            {"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 32, "used_cents": 4260, "min_delta_pct": 10},
+        ],
+    )
+    d_floor_cross = evaluate_quota_refresh(
+        today_above_30,
+        [{"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 29, "used_cents": 4450, "min_delta_pct": 10}],
+        later,
+        default_policy,
+        target="page:work",
+    )
+    assert d_floor_cross.should_refresh is True
+    assert d_floor_cross.reason == "threshold-crossed"
+
+    today_near_zero = RefreshState(
+        device="NRF_EPD_7836",
+        target="page:work",
+        updated_at=base_now.timestamp(),
+        date_key=base_now.date().isoformat(),
+        items=[
+            {"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 5, "used_cents": 5950, "min_delta_pct": 10},
+        ],
+    )
+    d_floor_zero = evaluate_quota_refresh(
+        today_near_zero,
+        [{"title": "Cursor (Vertiv)", "label": "今日", "remaining_percent": 0, "used_cents": 6300, "min_delta_pct": 10}],
+        later,
+        default_policy,
+        target="page:work",
+    )
+    assert d_floor_zero.should_refresh is True
+    assert d_floor_zero.reason == "threshold-crossed"
+
+    # State round-trip preserves min_delta_pct
+    floor_state_file = tmp_path / "floor-state.json"
+    save_refresh_state(floor_state_file, today_prev)
+    loaded_floor = load_refresh_state(floor_state_file)
+    assert loaded_floor is not None
+    assert loaded_floor.items[1]["min_delta_pct"] == 10

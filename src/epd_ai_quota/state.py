@@ -49,6 +49,11 @@ def _parse_items(raw_items: object) -> list[dict[str, object]] | None:
             if isinstance(used_cents, bool) or not isinstance(used_cents, int) or used_cents < 0:
                 return None
             item["used_cents"] = used_cents
+        if "min_delta_pct" in entry and entry["min_delta_pct"] is not None:
+            min_delta_pct = entry["min_delta_pct"]
+            if isinstance(min_delta_pct, bool) or not isinstance(min_delta_pct, int) or min_delta_pct < 0:
+                return None
+            item["min_delta_pct"] = min_delta_pct
         parsed.append(item)
     return parsed
 
@@ -160,6 +165,15 @@ def _item_used_cents(item: dict[str, object]) -> int | None:
     return raw
 
 
+def _item_min_delta_pct(item: dict[str, object]) -> int:
+    if "min_delta_pct" not in item or item["min_delta_pct"] is None:
+        return 0
+    raw = item["min_delta_pct"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"Invalid min_delta_pct in fingerprint item: {raw!r}")
+    return raw
+
+
 def evaluate_quota_refresh(
     prev: RefreshState | None,
     current_items: list[dict[str, object]],
@@ -181,9 +195,15 @@ def evaluate_quota_refresh(
         return RefreshDecision(True, "structure-changed")
 
     try:
-        pairs = [(_item_percent(p), _item_percent(c)) for p, c in zip(prev.items, current_items, strict=True)]
+        row_tuples: list[tuple[int, int, int]] = []
         cents_pairs: list[tuple[int, int]] = []
         for p, c in zip(prev.items, current_items, strict=True):
+            prev_pct = _item_percent(p)
+            curr_pct = _item_percent(c)
+            curr_min_delta = _item_min_delta_pct(c)
+            row_min_delta = 0 if policy.min_delta_pct == 0 else max(policy.min_delta_pct, curr_min_delta)
+            row_tuples.append((prev_pct, curr_pct, row_min_delta))
+
             prev_cents = _item_used_cents(p)
             curr_cents = _item_used_cents(c)
             if prev_cents is not None and curr_cents is not None:
@@ -191,14 +211,20 @@ def evaluate_quota_refresh(
     except ValueError:
         return RefreshDecision(True, "structure-changed")
 
-    if any((curr_pct - prev_pct) >= policy.min_delta_pct or (curr_pct == 100 and prev_pct < 100) for prev_pct, curr_pct in pairs) or any(
+    if any(
+        (curr_pct - prev_pct) >= row_min_delta or (curr_pct == 100 and prev_pct < 100)
+        for prev_pct, curr_pct, row_min_delta in row_tuples
+    ) or any(
         (curr_cents == 0 and prev_cents > 0) or (prev_cents - curr_cents) >= 100
         for prev_cents, curr_cents in cents_pairs
     ):
         return RefreshDecision(True, "quota-reset")
-    if any((prev_pct <= low_threshold) != (curr_pct <= low_threshold) for prev_pct, curr_pct in pairs):
+    if any(
+        ((prev_pct <= low_threshold) != (curr_pct <= low_threshold)) or (curr_pct == 0 and prev_pct > 0)
+        for prev_pct, curr_pct, _ in row_tuples
+    ):
         return RefreshDecision(True, "threshold-crossed")
-    if any(abs(curr_pct - prev_pct) >= policy.min_delta_pct for prev_pct, curr_pct in pairs):
+    if any(abs(curr_pct - prev_pct) >= row_min_delta for prev_pct, curr_pct, row_min_delta in row_tuples):
         return RefreshDecision(True, "delta")
     if policy.min_delta_cents > 0 and any(
         abs(curr_cents - prev_cents) >= policy.min_delta_cents for prev_cents, curr_cents in cents_pairs

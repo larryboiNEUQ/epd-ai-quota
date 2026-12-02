@@ -279,6 +279,8 @@ def sections_fingerprint(sections: Sequence[QuotaSection]) -> list[dict[str, obj
             }
             if row.used_cents is not None:
                 entry["used_cents"] = row.used_cents
+            if row.min_delta_pct_floor is not None:
+                entry["min_delta_pct"] = row.min_delta_pct_floor
             items.append(entry)
     return items
 

@@ -72,6 +72,7 @@ class QuotaRow:
     remaining_percent: int
     reset_text: str
     used_cents: int | None = None
+    min_delta_pct_floor: int | None = None
 
     def __post_init__(self) -> None:
         clamped = max(0, min(100, int(self.remaining_percent)))
@@ -80,6 +81,13 @@ class QuotaRow:
             if isinstance(self.used_cents, bool):
                 raise ValueError("used_cents must be an integer or None")
             object.__setattr__(self, "used_cents", int(self.used_cents))
+        if self.min_delta_pct_floor is not None:
+            if (
+                isinstance(self.min_delta_pct_floor, bool)
+                or not isinstance(self.min_delta_pct_floor, int)
+                or self.min_delta_pct_floor < 0
+            ):
+                raise ValueError("min_delta_pct_floor must be a non-negative integer or None")
 
 
 class QuotaFetchError(RuntimeError):
