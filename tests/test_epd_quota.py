@@ -39,7 +39,7 @@ from epd_ai_quota.models import (
     StaticImageTarget,
 )
 from epd_ai_quota.pages import list_pages, resolve_page
-from epd_ai_quota.pages.quota import QuotaRenderer
+from epd_ai_quota.pages.quota import QuotaRenderer, format_header_right_text
 from epd_ai_quota.state import (
     default_state_path,
     evaluate_hash_refresh,
@@ -257,6 +257,47 @@ def test_renderer_outputs_strict_bwr_bitmaps_and_png(battery_raw: str | None) ->
     assert color_counts is not None
     colors = {color for _, color in color_counts}
     assert colors == {COLOR_BLACK, COLOR_WHITE, COLOR_RED}
+
+
+def test_format_header_right_text() -> None:
+    tz = timezone(timedelta(hours=8))
+    assert format_header_right_text(datetime(2026, 12, 1, 22, 55, 0, tzinfo=tz)) == "十月廿三 更新于22:55"
+    assert format_header_right_text(datetime(2025, 7, 25, 8, 5, 0, tzinfo=tz)) == "闰六月初一 更新于08:05"
+
+
+@pytest.mark.parametrize("battery_raw", ["95%", "2.9V"])
+def test_renderer_long_lunar_date_with_battery(battery_raw: str) -> None:
+    tz = timezone(timedelta(hours=8))
+    snapshot = DashboardSnapshot(
+        generated_at=datetime(2025, 7, 25, 22, 55, 0, tzinfo=tz),
+        sections=(
+            QuotaSection(
+                title="Gemini Models",
+                badge="AGY",
+                badge_style=BadgeStyle.BLACK,
+                rows=(
+                    QuotaRow(label="5小时", remaining_percent=91, reset_text="1h31m后 (明天 00:05)"),
+                    QuotaRow(label="周配额", remaining_percent=94, reset_text="6d15h后 (12-08 14:05)"),
+                ),
+            ),
+        ),
+        battery=BatteryReading.parse(battery_raw),
+        device_name="NRF_EPD_7836",
+        rssi=-58,
+    )
+
+    rendered = QuotaRenderer().render(snapshot)
+    assert rendered.width == 400
+    assert rendered.height == 300
+    assert len(rendered.bw_bytes) == 15_000
+    assert len(rendered.red_bytes) == 15_000
+    assert rendered.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    img = Image.open(io.BytesIO(rendered.png_bytes)).convert("RGB")
+    assert img.size == (400, 300)
+    color_counts = img.getcolors(maxcolors=16)
+    assert color_counts is not None
+    assert {color for _, color in color_counts} == {COLOR_BLACK, COLOR_WHITE, COLOR_RED}
 
 
 def test_page_registry_resolve_and_list() -> None:

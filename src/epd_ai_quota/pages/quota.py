@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from typing import Sequence
 
 from PIL import Image, ImageDraw, ImageFont
@@ -29,6 +30,11 @@ def format_header_date_weekday(dt: object) -> str:
     """Format e.g. '2026年12月1日 周二'."""
     weekday = _WEEKDAYS_ZH[dt.weekday()]  # type: ignore[attr-defined]
     return f"{dt.year}年{dt.month}月{dt.day}日 {weekday}"  # type: ignore[attr-defined]
+
+
+def format_header_right_text(dt: datetime) -> str:
+    """Format e.g. '十月廿三 更新于22:55'."""
+    return f"{format_lunar_date(dt.date())} 更新于{dt:%H:%M}"
 
 
 class QuotaRenderer:
@@ -76,9 +82,8 @@ class QuotaRenderer:
         draw.text((8, 17), left_text, font=left_font, fill=COLOR_WHITE, anchor="lm")
         left_end = 8 + self._text_width(draw, left_text, left_font)
 
-        # Right side: optional battery icon + text, plus lunar date + HH:mm
-        lunar_str = format_lunar_date(dt.date())
-        right_time = f"{lunar_str} {dt:%H:%M}"
+        # Right side: optional battery icon + text, plus lunar date + 更新于HH:MM
+        right_time = format_header_right_text(dt)
         right_font = self._fonts.get(11, bold=True)
 
         right_cursor = float(EPD_WIDTH - 8)
