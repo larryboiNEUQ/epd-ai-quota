@@ -472,7 +472,8 @@ def test_cli_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert opts.timeout_seconds == 30
     assert opts.if_changed is False
     assert opts.force is False
-    assert opts.refresh_policy == RefreshPolicy(min_delta_pct=3, max_stale_seconds=3600)
+    assert RefreshPolicy() == RefreshPolicy(min_delta_pct=3, max_stale_seconds=0)
+    assert opts.refresh_policy == RefreshPolicy(min_delta_pct=3, max_stale_seconds=0)
     assert opts.state_file is None
     assert isinstance(opts.target, DynamicPageTarget)
     assert opts.target.page_name == "quota"

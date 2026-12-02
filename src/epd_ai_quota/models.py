@@ -228,7 +228,7 @@ class RefreshPolicy:
     """Thresholds controlling change-triggered BLE screen refreshes."""
 
     min_delta_pct: int = 3
-    max_stale_seconds: int = 3600
+    max_stale_seconds: int = 0
 
     def __post_init__(self) -> None:
         if isinstance(self.min_delta_pct, bool) or self.min_delta_pct < 0:

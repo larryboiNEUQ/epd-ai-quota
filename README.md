@@ -71,7 +71,7 @@ default_page = "quota"
 timeout = 30
 if_changed = false
 min_delta = 3
-max_age = 3600
+max_age = 0
 # agy_bin = "/opt/homebrew/bin/agy"
 # codex_bin = "/opt/homebrew/bin/codex"
 # battery = "95%"
@@ -101,13 +101,13 @@ max_age = 3600
 | `--if-changed` / `--no-if-changed` | `false` | 仅在内容发生显著变化时连接 BLE 刷屏，否则跳过 |
 | `--force` | `false` | 即使启用 `--if-changed` 也强制刷屏 |
 | `--min-delta <pct>` | `3` | `--if-changed` 模式下触发刷屏的最小配额百分比变化 |
-| `--max-age <sec>` | `3600` | `--if-changed` 模式下最长未刷新强制心跳秒数（`0` 表示禁用） |
+| `--max-age <sec>` | `0` | `--if-changed` 模式下最长未刷新强制心跳秒数（`0` 表示禁用；例如设为 `3600` 可每小时心跳刷新） |
 | `--state-file <path>` | `~/.cache/epd-ai-quota/<device>.json` | 自定义设备当前屏幕状态缓存文件路径 |
 | `--help`, `-h` | 无 | 显示帮助信息 |
 
 ## 定时自动刷新（变化才刷屏）
 
-默认每 **30 分钟** 轮询一次本地配额并启用 `--if-changed`：仅当发生首次运行、切换显示目标（如从固件日历切回配额页）、跨天、超过 `--max-age` 心跳（默认 1 小时）、配额重置上升、跨越 30% 低电量阈值或任一项变化 ≥ `--min-delta`（默认 3%）时，才唤醒蓝牙并刷新墨水屏；其余轮询直接本地跳过，省电且减少闪屏。静态图片仅在首次推送、切换目标或像素内容变化时刷新。
+默认每 **30 分钟** 轮询一次本地配额并启用 `--if-changed`：仅当发生首次运行、切换显示目标（如从固件日历切回配额页）、跨天、配额重置上升、跨越 30% 低电量阈值或任一项变化 ≥ `--min-delta`（默认 3%）时，才唤醒蓝牙并刷新墨水屏（`--max-age` 默认为 `0`，即禁用定期强制心跳刷新，可设为大于 `0` 开启）；其余轮询直接本地跳过，省电且减少闪屏。静态图片仅在首次推送、切换目标或像素内容变化时刷新。
 
 ### macOS (`launchd`)
 
