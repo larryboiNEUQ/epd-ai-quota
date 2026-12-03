@@ -23,6 +23,9 @@ _SQLITE_RO_TIMEOUT_SECONDS = 5.0
 _TOKEN_KEY = "cursorAuth/accessToken"
 _BACKEND_URL_KEY = "cursorAuth/storedServerBackendUrl"
 _CACHED_TEAM_KEY = "cursorAuth/cachedTeam"
+_TEAM_SPEND_PAGE_SIZE = 20
+_FILTERED_USAGE_PAGE_SIZE = 500
+_FILTERED_USAGE_MAX_PAGES = 20
 
 
 def default_cursor_state_db_path() -> Path:
@@ -112,24 +115,94 @@ def load_cursor_credentials(db_path: Path | None = None) -> tuple[str, str, int 
     return token, backend_url, cached_team_id
 
 
-def parse_cursor_teams_json(
-    raw_data: str | bytes,
-    preferred_team_id: int | None = None,
-) -> tuple[int, str]:
-    """Select the target Cursor team (id, name) from a GetTeams JSON response."""
+def _parse_json_dict(raw_data: str | bytes, label: str) -> dict[str, Any]:
     try:
         root = json.loads(raw_data)
     except (json.JSONDecodeError, TypeError) as exc:
         raise QuotaFetchError(
-            f"Invalid Cursor GetTeams JSON: {exc}",
+            f"Invalid {label}: {exc}",
             reason="invalid-payload",
         ) from exc
 
     if not isinstance(root, dict):
         raise QuotaFetchError(
-            "Invalid Cursor GetTeams JSON: root is not an object",
+            f"Invalid {label}: root is not an object",
             reason="invalid-payload",
         )
+    return root
+
+
+def _parse_optional_non_bool_int(
+    value: Any,
+    label: str,
+    *,
+    min_value: int | None = 0,
+    allow_numeric_str: bool = False,
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise QuotaFetchError(f"Invalid {label}: cannot be bool", reason="invalid-payload")
+    if isinstance(value, int):
+        parsed = value
+    elif allow_numeric_str and isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+            raise QuotaFetchError(f"Invalid {label}: {value!r}", reason="invalid-payload")
+        parsed = int(cleaned)
+    else:
+        raise QuotaFetchError(f"Invalid {label}: {value!r}", reason="invalid-payload")
+
+    if min_value is not None and parsed < min_value:
+        raise QuotaFetchError(f"Invalid {label}: {value!r}", reason="invalid-payload")
+    return parsed
+
+
+def _parse_finite_number(
+    value: Any,
+    label: str,
+    *,
+    min_value: float = 0.0,
+    allow_zero: bool = True,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QuotaFetchError(f"Invalid {label}: {value!r}", reason="invalid-payload")
+    num = float(value)
+    if not math.isfinite(num) or (num <= 0.0 if not allow_zero else num < min_value):
+        raise QuotaFetchError(f"Invalid {label}: {value!r}", reason="invalid-payload")
+    return num
+
+
+def parse_cursor_me_json(raw_data: str | bytes) -> tuple[str, int | None, int | None]:
+    """Extract (email, user_id, team_id) from a Cursor GetMe JSON response."""
+    root = _parse_json_dict(raw_data, "Cursor GetMe JSON")
+    raw_email = root.get("email")
+    if not isinstance(raw_email, str) or not raw_email.strip():
+        raise QuotaFetchError(
+            "Invalid Cursor GetMe JSON: missing non-empty email",
+            reason="invalid-payload",
+        )
+    user_id = _parse_optional_non_bool_int(
+        root.get("userId"),
+        "Cursor GetMe JSON: userId",
+        min_value=0,
+        allow_numeric_str=True,
+    )
+    team_id = _parse_optional_non_bool_int(
+        root.get("teamId"),
+        "Cursor GetMe JSON: teamId",
+        min_value=None,
+        allow_numeric_str=False,
+    )
+    return raw_email.strip(), user_id, team_id
+
+
+def parse_cursor_teams_json(
+    raw_data: str | bytes,
+    preferred_team_id: int | None = None,
+) -> tuple[int, str]:
+    """Select the target Cursor team (id, name) from a GetTeams JSON response."""
+    root = _parse_json_dict(raw_data, "Cursor GetTeams JSON")
 
     teams_raw = root.get("teams")
     if not isinstance(teams_raw, list) or not teams_raw:
@@ -310,85 +383,56 @@ def local_day_window_ms(now: datetime) -> tuple[int, int]:
 
 def parse_cursor_today_spend_cents(raw_data: str | bytes) -> int:
     """Parse GetAggregatedUsageEvents JSON response into integer spend cents."""
-    try:
-        root = json.loads(raw_data)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise QuotaFetchError(
-            f"Invalid Cursor aggregated usage JSON: {exc}",
-            reason="invalid-payload",
-        ) from exc
-
-    if not isinstance(root, dict):
-        raise QuotaFetchError(
-            "Invalid Cursor aggregated usage JSON: root is not an object",
-            reason="invalid-payload",
-        )
-
+    root = _parse_json_dict(raw_data, "Cursor aggregated usage JSON")
     raw_cost = root.get("totalCostCents")
     if raw_cost is None:
         return 0
-    if (
-        isinstance(raw_cost, bool)
-        or not isinstance(raw_cost, (int, float))
-        or not math.isfinite(float(raw_cost))
-        or float(raw_cost) < 0
-    ):
-        raise QuotaFetchError(
-            f"Invalid Cursor aggregated usage JSON: totalCostCents invalid: {raw_cost!r}",
-            reason="invalid-payload",
+    return round(
+        _parse_finite_number(
+            raw_cost,
+            "Cursor aggregated usage JSON: totalCostCents",
+            min_value=0.0,
+            allow_zero=True,
         )
-    return round(float(raw_cost))
+    )
 
 
-def parse_cursor_period_usage_json(
-    raw_data: str | bytes,
+def build_cursor_quota_section(
     *,
     team_name: str,
+    overall_limit_cents: int,
+    overall_used_cents: int,
+    overall_remaining_cents: int | None = None,
+    cycle_start: Any,
+    cycle_end: Any,
     today_used_cents: int = 0,
     now: datetime | None = None,
 ) -> QuotaSection:
-    """Parse Cursor GetCurrentPeriodUsage JSON response into a two-row QuotaSection."""
+    """Build a two-row Cursor QuotaSection with workday-amortized daily budget."""
     if isinstance(today_used_cents, bool) or not isinstance(today_used_cents, int) or today_used_cents < 0:
         raise ValueError(f"today_used_cents must be a non-negative integer, got {today_used_cents!r}")
-
-    try:
-        root = json.loads(raw_data)
-    except (json.JSONDecodeError, TypeError) as exc:
+    if isinstance(overall_limit_cents, bool) or not isinstance(overall_limit_cents, int) or overall_limit_cents < 1:
         raise QuotaFetchError(
-            f"Invalid Cursor usage JSON: {exc}",
+            f"Invalid Cursor usage JSON: overall_limit_cents invalid: {overall_limit_cents!r}",
             reason="invalid-payload",
-        ) from exc
-
-    if not isinstance(root, dict):
+        )
+    if isinstance(overall_used_cents, bool) or not isinstance(overall_used_cents, int) or overall_used_cents < 0:
         raise QuotaFetchError(
-            "Invalid Cursor usage JSON: root is not an object",
+            f"Invalid Cursor usage JSON: overall_used_cents invalid: {overall_used_cents!r}",
             reason="invalid-payload",
         )
 
-    spend = root.get("spendLimitUsage")
-    if not isinstance(spend, dict):
-        raise QuotaFetchError(
-            "Invalid Cursor usage JSON: missing spendLimitUsage",
-            reason="invalid-payload",
-        )
-
-    overall_limit = _require_non_bool_int(spend, "overallLimit", min_value=1)
-    overall_used = _require_non_bool_int(spend, "overallUsed", min_value=0)
-    if spend.get("overallRemaining") is not None:
-        overall_remaining = _require_non_bool_int(spend, "overallRemaining", min_value=0)
+    if overall_remaining_cents is None:
+        overall_remaining = max(0, overall_limit_cents - overall_used_cents)
     else:
-        overall_remaining = max(0, overall_limit - overall_used)
+        overall_remaining = overall_remaining_cents
 
     ref_now = _resolve_now(now)
-    remaining_pct = max(0, min(100, round((overall_remaining * 100) / overall_limit)))
-    reset_subtitle = _format_billing_cycle_reset(root.get("billingCycleEnd"), now=ref_now)
+    remaining_pct = max(0, min(100, round((overall_remaining * 100) / overall_limit_cents)))
+    reset_subtitle = _format_billing_cycle_reset(cycle_end, now=ref_now)
 
-    pool_at_day_start = max(0, min(overall_limit, overall_remaining + today_used_cents))
-    remaining_workdays = count_remaining_workdays(
-        root.get("billingCycleStart"),
-        root.get("billingCycleEnd"),
-        ref_now,
-    )
+    pool_at_day_start = max(0, min(overall_limit_cents, overall_remaining + today_used_cents))
+    remaining_workdays = count_remaining_workdays(cycle_start, cycle_end, ref_now)
     daily_budget_cents = round(pool_at_day_start / remaining_workdays)
     today_remaining_cents = max(0, daily_budget_cents - today_used_cents)
     today_remaining_pct = (
@@ -397,8 +441,8 @@ def parse_cursor_period_usage_json(
         else max(0, min(100, round((today_remaining_cents * 100) / daily_budget_cents)))
     )
 
-    used_str = format_cents_as_dollars(overall_used)
-    limit_str = format_cents_as_dollars(overall_limit)
+    used_str = format_cents_as_dollars(overall_used_cents)
+    limit_str = format_cents_as_dollars(overall_limit_cents)
 
     return QuotaSection(
         title=f"Cursor ({team_name})",
@@ -410,7 +454,7 @@ def parse_cursor_period_usage_json(
                 label="月额度",
                 remaining_percent=remaining_pct,
                 reset_text=f"已用{used_str} / {limit_str}",
-                used_cents=overall_used,
+                used_cents=overall_used_cents,
             ),
             QuotaRow(
                 label="今日",
@@ -424,6 +468,195 @@ def parse_cursor_period_usage_json(
             ),
         ),
     )
+
+
+def parse_cursor_period_usage_json(
+    raw_data: str | bytes,
+    *,
+    team_name: str,
+    today_used_cents: int = 0,
+    now: datetime | None = None,
+) -> QuotaSection:
+    """Parse Cursor GetCurrentPeriodUsage JSON response into a two-row QuotaSection."""
+    root = _parse_json_dict(raw_data, "Cursor usage JSON")
+    spend = root.get("spendLimitUsage")
+    if not isinstance(spend, dict):
+        raise QuotaFetchError(
+            "Invalid Cursor usage JSON: missing spendLimitUsage",
+            reason="invalid-payload",
+        )
+
+    overall_limit = _require_non_bool_int(spend, "overallLimit", min_value=1)
+    overall_used = _require_non_bool_int(spend, "overallUsed", min_value=0)
+    overall_remaining = (
+        _require_non_bool_int(spend, "overallRemaining", min_value=0)
+        if spend.get("overallRemaining") is not None
+        else None
+    )
+
+    return build_cursor_quota_section(
+        team_name=team_name,
+        overall_limit_cents=overall_limit,
+        overall_used_cents=overall_used,
+        overall_remaining_cents=overall_remaining,
+        cycle_start=root.get("billingCycleStart"),
+        cycle_end=root.get("billingCycleEnd"),
+        today_used_cents=today_used_cents,
+        now=now,
+    )
+
+
+def _team_spend_entry_matches(
+    entry: dict[str, Any],
+    *,
+    target_email_norm: str,
+    user_id: int | None,
+) -> bool:
+    if user_id is not None:
+        raw_uid = entry.get("userId")
+        if not isinstance(raw_uid, bool):
+            if isinstance(raw_uid, int) and raw_uid == user_id:
+                return True
+            if isinstance(raw_uid, str):
+                cleaned_uid = raw_uid.strip()
+                if cleaned_uid.isascii() and cleaned_uid.isdigit() and int(cleaned_uid) == user_id:
+                    return True
+    raw_email = entry.get("email")
+    return isinstance(raw_email, str) and raw_email.strip().lower() == target_email_norm
+
+
+def parse_cursor_team_spend_json(
+    raw_data: str | bytes,
+    *,
+    user_email: str,
+    user_id: int | None = None,
+    team_name: str,
+    today_used_cents: int = 0,
+    now: datetime | None = None,
+) -> QuotaSection:
+    """Parse Cursor GetTeamSpend JSON response for the matching team member."""
+    root = _parse_json_dict(raw_data, "Cursor GetTeamSpend JSON")
+    cycle_start = root.get("subscriptionCycleStart")
+    cycle_end = root.get("nextCycleStart")
+    if cycle_start is None or cycle_end is None:
+        raise QuotaFetchError(
+            "Invalid Cursor GetTeamSpend JSON: missing subscriptionCycleStart or nextCycleStart",
+            reason="invalid-payload",
+        )
+
+    members_raw = root.get("teamMemberSpend")
+    if not isinstance(members_raw, list):
+        raise QuotaFetchError(
+            "Invalid Cursor GetTeamSpend JSON: missing teamMemberSpend list",
+            reason="invalid-payload",
+        )
+
+    target_email_norm = user_email.strip().lower()
+    matched: dict[str, Any] | None = None
+    for entry in members_raw:
+        if not isinstance(entry, dict):
+            raise QuotaFetchError(
+                "Invalid Cursor GetTeamSpend JSON: member entry is not an object",
+                reason="invalid-payload",
+            )
+        if matched is None and _team_spend_entry_matches(
+            entry,
+            target_email_norm=target_email_norm,
+            user_id=user_id,
+        ):
+            matched = entry
+
+    if matched is None:
+        raise QuotaFetchError(
+            f"Invalid Cursor GetTeamSpend JSON: no matching member for {user_email}",
+            reason="invalid-payload",
+        )
+
+    raw_limit = matched.get("effectivePerUserLimitDollars")
+    if raw_limit is None:
+        raw_limit = matched.get("monthlyLimitDollars")
+    limit_dollars = _parse_finite_number(
+        raw_limit,
+        "Cursor GetTeamSpend JSON: limit dollars",
+        allow_zero=False,
+    )
+    overall_limit_cents = round(limit_dollars * 100)
+
+    raw_used = matched.get("overallSpendCents")
+    if raw_used is None:
+        raw_used = matched.get("spendCents")
+    if raw_used is None:
+        overall_used_cents = 0
+    else:
+        overall_used_cents = round(
+            _parse_finite_number(
+                raw_used,
+                "Cursor GetTeamSpend JSON: spend cents",
+                min_value=0.0,
+                allow_zero=True,
+            )
+        )
+
+    return build_cursor_quota_section(
+        team_name=team_name,
+        overall_limit_cents=overall_limit_cents,
+        overall_used_cents=overall_used_cents,
+        overall_remaining_cents=None,
+        cycle_start=cycle_start,
+        cycle_end=cycle_end,
+        today_used_cents=today_used_cents,
+        now=now,
+    )
+
+
+def parse_cursor_filtered_usage_page_json(
+    raw_data: str | bytes,
+    *,
+    user_id: int | None = None,
+) -> tuple[float, int, int]:
+    """Parse one GetFilteredUsageEvents page into (charged_cents_sum, page_event_count, total_count)."""
+    root = _parse_json_dict(raw_data, "Cursor GetFilteredUsageEvents JSON")
+    total_count = _parse_optional_non_bool_int(
+        root.get("totalUsageEventsCount"),
+        "Cursor GetFilteredUsageEvents JSON: totalUsageEventsCount",
+        min_value=0,
+        allow_numeric_str=False,
+    )
+    if total_count is None:
+        total_count = 0
+
+    raw_events = root.get("usageEventsDisplay")
+    if raw_events is None:
+        events: list[Any] = []
+    elif isinstance(raw_events, list):
+        events = raw_events
+    else:
+        raise QuotaFetchError(
+            "Invalid Cursor GetFilteredUsageEvents JSON: usageEventsDisplay is not a list",
+            reason="invalid-payload",
+        )
+
+    page_cents = 0.0
+    for ev in events:
+        if not isinstance(ev, dict):
+            raise QuotaFetchError(
+                "Invalid Cursor GetFilteredUsageEvents JSON: event entry is not an object",
+                reason="invalid-payload",
+            )
+        owning_user = ev.get("owningUser")
+        if user_id is not None and owning_user is not None and str(owning_user) != str(user_id):
+            continue
+        raw_charged = ev.get("chargedCents")
+        if raw_charged is None:
+            continue
+        page_cents += _parse_finite_number(
+            raw_charged,
+            "Cursor GetFilteredUsageEvents JSON: chargedCents",
+            min_value=0.0,
+            allow_zero=True,
+        )
+
+    return page_cents, len(events), total_count
 
 
 def _redact_token(text: str, token: str) -> str:
@@ -503,34 +736,73 @@ def fetch_cursor(
     token, backend_url, cached_team_id = load_cursor_credentials(db_path=db_path)
     deadline = time.monotonic() + float(timeout_seconds)
 
+    me_raw = _post_connect_json(
+        f"{backend_url}/aiserver.v1.DashboardService/GetMe",
+        {},
+        token=token,
+        timeout_seconds=_remaining_timeout(deadline, timeout_seconds),
+    )
+    user_email, user_id, me_team_id = parse_cursor_me_json(me_raw)
+
     teams_raw = _post_connect_json(
         f"{backend_url}/aiserver.v1.DashboardService/GetTeams",
         {},
         token=token,
         timeout_seconds=_remaining_timeout(deadline, timeout_seconds),
     )
-    team_id, team_name = parse_cursor_teams_json(teams_raw, preferred_team_id=cached_team_id)
+    preferred_team_id = cached_team_id if cached_team_id is not None else me_team_id
+    team_id, team_name = parse_cursor_teams_json(teams_raw, preferred_team_id=preferred_team_id)
 
-    usage_raw = _post_connect_json(
-        f"{backend_url}/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
-        {"teamId": team_id, "includePooledUsage": True},
+    team_spend_raw = _post_connect_json(
+        f"{backend_url}/aiserver.v1.DashboardService/GetTeamSpend",
+        {
+            "teamId": team_id,
+            "searchTerm": user_email,
+            "page": 1,
+            "pageSize": _TEAM_SPEND_PAGE_SIZE,
+        },
         token=token,
         timeout_seconds=_remaining_timeout(deadline, timeout_seconds),
     )
 
     ref_now = _resolve_now(now)
     start_ms, end_ms = local_day_window_ms(ref_now)
-    today_events_raw = _post_connect_json(
-        f"{backend_url}/aiserver.v1.DashboardService/GetAggregatedUsageEvents",
-        {"teamId": team_id, "startDate": start_ms, "endDate": end_ms},
-        token=token,
-        timeout_seconds=_remaining_timeout(deadline, timeout_seconds),
-    )
-    today_used_cents = parse_cursor_today_spend_cents(today_events_raw)
+    today_charged_float = 0.0
+    fetched = 0
+    for page in range(1, _FILTERED_USAGE_MAX_PAGES + 1):
+        payload: dict[str, Any] = {
+            "teamId": team_id,
+            "startDate": start_ms,
+            "endDate": end_ms,
+            "page": page,
+            "pageSize": _FILTERED_USAGE_PAGE_SIZE,
+        }
+        if user_id is not None:
+            payload["userId"] = user_id
+        page_raw = _post_connect_json(
+            f"{backend_url}/aiserver.v1.DashboardService/GetFilteredUsageEvents",
+            payload,
+            token=token,
+            timeout_seconds=_remaining_timeout(deadline, timeout_seconds),
+        )
+        page_cents, page_count, total_count = parse_cursor_filtered_usage_page_json(
+            page_raw,
+            user_id=user_id,
+        )
+        today_charged_float += page_cents
+        fetched += page_count
+        if (
+            page_count == 0
+            or (total_count > 0 and fetched >= total_count)
+            or (total_count == 0 and page_count < _FILTERED_USAGE_PAGE_SIZE)
+        ):
+            break
 
-    return parse_cursor_period_usage_json(
-        usage_raw,
+    return parse_cursor_team_spend_json(
+        team_spend_raw,
+        user_email=user_email,
+        user_id=user_id,
         team_name=team_name,
-        today_used_cents=today_used_cents,
+        today_used_cents=round(today_charged_float),
         now=ref_now,
     )

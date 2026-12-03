@@ -28,7 +28,10 @@ from epd_ai_quota.cursor import (
     format_cents_as_dollars,
     load_cursor_credentials,
     local_day_window_ms,
+    parse_cursor_filtered_usage_page_json,
+    parse_cursor_me_json,
     parse_cursor_period_usage_json,
+    parse_cursor_team_spend_json,
     parse_cursor_teams_json,
     parse_cursor_today_spend_cents,
 )
@@ -1839,7 +1842,7 @@ def test_load_cursor_credentials_and_http_error_redaction(
     def fake_urlopen(req: object, timeout: int = 30) -> object:
         del req, timeout
         raise urllib.error.HTTPError(
-            url="https://api2.cursor.sh/aiserver.v1.DashboardService/GetTeams",
+            url="https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe",
             code=401,
             msg="Unauthorized",
             hdrs=None,  # type: ignore[arg-type]
@@ -1853,7 +1856,7 @@ def test_load_cursor_credentials_and_http_error_redaction(
     assert secret_token not in str(exc_http.value)
     assert "[REDACTED]" in str(exc_http.value)
 
-    # Full fetch_cursor calls GetTeams -> GetCurrentPeriodUsage -> GetAggregatedUsageEvents
+    # Full fetch_cursor calls GetMe -> GetTeams -> GetTeamSpend -> paginated GetFilteredUsageEvents
     tz = timezone(timedelta(hours=8))
     now = datetime(2026, 12, 2, 14, 0, 0, tzinfo=tz)
     expected_start_ms, expected_end_ms = local_day_window_ms(now)
@@ -1878,33 +1881,260 @@ def test_load_cursor_credentials_and_http_error_redaction(
         assert timeout > 0
         body = json.loads(req.data.decode("utf-8")) if req.data else {}
         calls.append((req.full_url, body))
+        if req.full_url.endswith("/GetMe"):
+            return _FakeResp(
+                json.dumps({"email": "alice@vertiv.com", "userId": "9001", "teamId": 42}).encode()
+            )
         if req.full_url.endswith("/GetTeams"):
-            return _FakeResp(json.dumps({"teams": [{"id": 77, "name": "Vertiv", "isEnterprise": True}]}).encode())
-        if req.full_url.endswith("/GetCurrentPeriodUsage"):
             return _FakeResp(
                 json.dumps({
-                    "billingCycleStart": cycle_start_ms,
-                    "billingCycleEnd": cycle_end_ms,
-                    "spendLimitUsage": {"overallLimit": 160000, "overallUsed": 22692, "overallRemaining": 137308},
+                    "teams": [
+                        {"id": 42, "name": "Other", "isEnterprise": True},
+                        {"id": 77, "name": "Vertiv", "isEnterprise": True},
+                    ]
                 }).encode()
             )
-        if req.full_url.endswith("/GetAggregatedUsageEvents"):
-            return _FakeResp(json.dumps({"totalCostCents": 519.2235}).encode())
+        if req.full_url.endswith("/GetTeamSpend"):
+            return _FakeResp(
+                json.dumps({
+                    "subscriptionCycleStart": cycle_start_ms,
+                    "nextCycleStart": cycle_end_ms,
+                    "teamMemberSpend": [
+                        {
+                            "userId": 9002,
+                            "email": "alice.smith@vertiv.com",
+                            "effectivePerUserLimitDollars": 1000,
+                            "overallSpendCents": 100,
+                        },
+                        {
+                            "userId": 9001,
+                            "email": "alice@vertiv.com",
+                            "effectivePerUserLimitDollars": 1600,
+                            "overallSpendCents": 22692,
+                        },
+                    ],
+                }).encode()
+            )
+        if req.full_url.endswith("/GetFilteredUsageEvents"):
+            page = body.get("page")
+            if page == 1:
+                return _FakeResp(
+                    json.dumps({
+                        "totalUsageEventsCount": 3,
+                        "usageEventsDisplay": [
+                            {"owningUser": 9001, "chargedCents": 259.4},
+                            {"owningUser": 9999, "chargedCents": 9999.0},
+                        ],
+                    }).encode()
+                )
+            if page == 2:
+                return _FakeResp(
+                    json.dumps({
+                        "totalUsageEventsCount": 3,
+                        "usageEventsDisplay": [
+                            {"owningUser": "9001", "chargedCents": 259.4},
+                        ],
+                    }).encode()
+                )
+            raise AssertionError(f"Unexpected GetFilteredUsageEvents page: {page}")
         raise AssertionError(f"Unexpected URL: {req.full_url}")
 
     monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_ok)
     fetched = fetch_cursor(timeout_seconds=10, db_path=valid_db, now=now)
     assert [url.rsplit("/", 1)[-1] for url, _ in calls] == [
+        "GetMe",
         "GetTeams",
-        "GetCurrentPeriodUsage",
-        "GetAggregatedUsageEvents",
+        "GetTeamSpend",
+        "GetFilteredUsageEvents",
+        "GetFilteredUsageEvents",
     ]
-    assert calls[1][1] == {"teamId": 77, "includePooledUsage": True}
-    assert calls[2][1] == {"teamId": 77, "startDate": expected_start_ms, "endDate": expected_end_ms}
+    assert calls[0][1] == {}
+    assert calls[1][1] == {}
+    assert calls[2][1] == {
+        "teamId": 77,
+        "searchTerm": "alice@vertiv.com",
+        "page": 1,
+        "pageSize": 20,
+    }
+    assert calls[3][1] == {
+        "teamId": 77,
+        "startDate": expected_start_ms,
+        "endDate": expected_end_ms,
+        "page": 1,
+        "pageSize": 500,
+        "userId": 9001,
+    }
+    assert calls[4][1] == {
+        "teamId": 77,
+        "startDate": expected_start_ms,
+        "endDate": expected_end_ms,
+        "page": 2,
+        "pageSize": 500,
+        "userId": 9001,
+    }
+    # 259.4 + 259.4 = 518.8 -> rounded across pages to 519 cents ($5.2)
     assert [(r.label, r.remaining_percent, r.reset_text) for r in fetched.rows] == [
         ("月额度", 86, "已用$226.9 / $1,600"),
         ("今日", 92, "已用$5.2 / $62.6"),
     ]
+
+
+def test_parse_cursor_realtime_endpoints() -> None:
+    # parse_cursor_me_json: numeric string userId, int userId, omitted optionals, invalid payloads
+    assert parse_cursor_me_json('{"email": " alice@acme.com ", "userId": "9001", "teamId": 42}') == (
+        "alice@acme.com",
+        9001,
+        42,
+    )
+    assert parse_cursor_me_json('{"email": "bob@acme.com", "userId": 7}') == ("bob@acme.com", 7, None)
+    for bad_me in (
+        "not json",
+        "[]",
+        "{}",
+        '{"email": "   "}',
+        '{"email": 123}',
+        '{"email": "a@b.com", "userId": true}',
+        '{"email": "a@b.com", "userId": -1}',
+        '{"email": "a@b.com", "userId": "abc"}',
+        '{"email": "a@b.com", "userId": ""}',
+        '{"email": "a@b.com", "userId": 1.5}',
+        '{"email": "a@b.com", "teamId": true}',
+        '{"email": "a@b.com", "teamId": "42"}',
+    ):
+        with pytest.raises(QuotaFetchError) as exc_me:
+            parse_cursor_me_json(bad_me)
+        assert exc_me.value.reason == "invalid-payload"
+
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=tz)
+    cycle_start_ms = str(int(datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+    cycle_end_ms = str(int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+
+    # parse_cursor_team_spend_json: exact email match among multiple rows, fallback fields, proto3 omitted spend=0
+    multi_member_json = json.dumps({
+        "subscriptionCycleStart": cycle_start_ms,
+        "nextCycleStart": cycle_end_ms,
+        "teamMemberSpend": [
+            {
+                "userId": 100,
+                "email": "alice.smith@acme.com",
+                "effectivePerUserLimitDollars": 500,
+                "overallSpendCents": 49900,
+            },
+            {
+                "userId": 200,
+                "email": "Alice@Acme.com",
+                "effectivePerUserLimitDollars": 1600,
+                "overallSpendCents": 22692,
+            },
+        ],
+    })
+    section = parse_cursor_team_spend_json(
+        multi_member_json,
+        user_email="alice@acme.com",
+        user_id=None,
+        team_name="Acme Corp",
+        today_used_cents=519,
+        now=now,
+    )
+    assert section.title == "Cursor (Acme Corp)"
+    assert section.subtitle == "01-01重置"
+    assert [(r.label, r.remaining_percent, r.reset_text, r.used_cents) for r in section.rows] == [
+        ("月额度", 86, "已用$226.9 / $1,600", 22692),
+        ("今日", 92, "已用$5.2 / $62.6", 519),
+    ]
+
+    # Fallback to monthlyLimitDollars and spendCents, plus omitted spend -> 0
+    fallback_json = json.dumps({
+        "subscriptionCycleStart": int(cycle_start_ms),
+        "nextCycleStart": int(cycle_end_ms),
+        "teamMemberSpend": [
+            {"userId": 200, "email": "other@acme.com", "monthlyLimitDollars": 1000},
+        ],
+    })
+    zero_spend_section = parse_cursor_team_spend_json(
+        fallback_json,
+        user_email="alice@acme.com",
+        user_id=200,
+        team_name="Acme Corp",
+        now=now,
+    )
+    assert zero_spend_section.rows[0].remaining_percent == 100
+    assert zero_spend_section.rows[0].reset_text == "已用$0 / $1,000"
+    assert zero_spend_section.rows[0].used_cents == 0
+
+    for bad_spend in (
+        "not json",
+        "{}",
+        json.dumps({"subscriptionCycleStart": cycle_start_ms, "teamMemberSpend": []}),
+        json.dumps({"subscriptionCycleStart": cycle_start_ms, "nextCycleStart": cycle_end_ms}),
+        json.dumps({
+            "subscriptionCycleStart": cycle_start_ms,
+            "nextCycleStart": cycle_end_ms,
+            "teamMemberSpend": [{"userId": 999, "email": "nobody@acme.com", "monthlyLimitDollars": 100}],
+        }),
+        json.dumps({
+            "subscriptionCycleStart": cycle_start_ms,
+            "nextCycleStart": cycle_end_ms,
+            "teamMemberSpend": [{"userId": 200, "email": "alice@acme.com", "effectivePerUserLimitDollars": 0}],
+        }),
+        json.dumps({
+            "subscriptionCycleStart": cycle_start_ms,
+            "nextCycleStart": cycle_end_ms,
+            "teamMemberSpend": [
+                {"userId": 200, "email": "alice@acme.com", "effectivePerUserLimitDollars": 100, "overallSpendCents": -1}
+            ],
+        }),
+        json.dumps({
+            "subscriptionCycleStart": cycle_start_ms,
+            "nextCycleStart": cycle_end_ms,
+            "teamMemberSpend": [
+                {"userId": 200, "email": "alice@acme.com", "effectivePerUserLimitDollars": True}
+            ],
+        }),
+    ):
+        with pytest.raises(QuotaFetchError) as exc_spend:
+            parse_cursor_team_spend_json(
+                bad_spend,
+                user_email="alice@acme.com",
+                user_id=200,
+                team_name="Acme Corp",
+                now=now,
+            )
+        assert exc_spend.value.reason == "invalid-payload"
+
+    # parse_cursor_filtered_usage_page_json: sub-cent float sum, omitted chargedCents=0, owningUser filter
+    assert parse_cursor_filtered_usage_page_json("{}") == (0.0, 0, 0)
+    page_cents, page_len, total_count = parse_cursor_filtered_usage_page_json(
+        json.dumps({
+            "totalUsageEventsCount": 5,
+            "usageEventsDisplay": [
+                {"owningUser": 200, "chargedCents": 0.4},
+                {"owningUser": "200"},
+                {"owningUser": 200, "chargedCents": 0.4},
+                {"owningUser": 999, "chargedCents": 100.0},
+            ],
+        }),
+        user_id=200,
+    )
+    assert page_cents == pytest.approx(0.8)
+    assert page_len == 4
+    assert total_count == 5
+
+    for bad_page in (
+        "not json",
+        "[]",
+        '{"totalUsageEventsCount": -1}',
+        '{"totalUsageEventsCount": true}',
+        '{"usageEventsDisplay": {}}',
+        '{"usageEventsDisplay": ["bad"]}',
+        '{"usageEventsDisplay": [{"chargedCents": -0.5}]}',
+        '{"usageEventsDisplay": [{"chargedCents": true}]}',
+        '{"usageEventsDisplay": [{"chargedCents": "1.5"}]}',
+    ):
+        with pytest.raises(QuotaFetchError) as exc_page:
+            parse_cursor_filtered_usage_page_json(bad_page, user_id=200)
+        assert exc_page.value.reason == "invalid-payload"
 
 
 def test_fetch_work_sections_filters_claude_and_fails_closed(
