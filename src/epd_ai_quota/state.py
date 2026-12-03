@@ -8,6 +8,7 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .models import RefreshDecision, RefreshPolicy, RefreshState
 
@@ -108,17 +109,9 @@ def load_refresh_state(path: Path) -> RefreshState | None:
     )
 
 
-def save_refresh_state(path: Path, state: RefreshState) -> None:
-    """Atomically write persisted screen state via same-directory temp file + os.replace."""
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON payload via same-directory temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "device": state.device,
-        "target": state.target,
-        "updated_at": state.updated_at,
-        "date_key": state.date_key,
-        "items": state.items,
-        "hash": state.content_hash,
-    }
     encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
     tmp_path: Path | None = None
@@ -143,6 +136,19 @@ def save_refresh_state(path: Path, state: RefreshState) -> None:
             except OSError:
                 pass
         raise
+
+
+def save_refresh_state(path: Path, state: RefreshState) -> None:
+    """Atomically write persisted screen state via same-directory temp file + os.replace."""
+    payload = {
+        "device": state.device,
+        "target": state.target,
+        "updated_at": state.updated_at,
+        "date_key": state.date_key,
+        "items": state.items,
+        "hash": state.content_hash,
+    }
+    write_json_atomic(path, payload)
 
 
 def _item_structure(items: list[dict[str, object]]) -> list[tuple[str, str]]:

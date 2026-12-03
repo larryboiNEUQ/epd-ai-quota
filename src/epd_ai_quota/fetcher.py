@@ -16,11 +16,19 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any
 
 from .cursor import fetch_cursor
+from .gemini import (
+    build_gemini_daily_row,
+    default_gemini_baseline_path,
+    load_gemini_baseline,
+    reconcile_gemini_baseline,
+    save_gemini_baseline,
+)
 from .models import (
     BadgeStyle,
     ProviderFailure,
@@ -262,11 +270,11 @@ def _window_sort_order(window: str | None) -> int:
     return 2
 
 
-def parse_antigravity_usage_json(
+def _parse_antigravity_usage_with_weekly(
     raw_data: str | bytes,
     now: datetime | None = None,
-) -> list[QuotaSection]:
-    """Parse `agy -p /usage --output-format json` payload into QuotaSections."""
+) -> tuple[list[QuotaSection], tuple[float, float | None] | None]:
+    """Parse `agy -p /usage --output-format json` payload into QuotaSections and Gemini weekly meta."""
     try:
         root = json.loads(raw_data)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -287,6 +295,7 @@ def parse_antigravity_usage_json(
         raise QuotaFetchError("Invalid agy JSON: missing command.data.groups", reason="invalid-payload")
 
     sections: list[QuotaSection] = []
+    gemini_weekly: tuple[float, float | None] | None = None
     for group in groups:
         if not isinstance(group, dict):
             raise QuotaFetchError("Invalid agy JSON: group entry is not an object", reason="invalid-payload")
@@ -311,8 +320,9 @@ def parse_antigravity_usage_json(
         rows: list[QuotaRow] = []
         for bucket in buckets:
             window = bucket.get("window")
+            window_str = window if isinstance(window, str) else None
             label = _window_display_label(
-                window if isinstance(window, str) else None,
+                window_str,
                 bucket.get("name") if isinstance(bucket.get("name"), str) else None,
             )
             fraction_raw = bucket.get("remaining_fraction")
@@ -334,7 +344,10 @@ def parse_antigravity_usage_json(
                 )
             pct = max(0, min(100, round(fraction * 100.0)))
             reset_raw = bucket.get("reset_time")
-            reset_text = format_reset_date(reset_raw if isinstance(reset_raw, str) else "", now=now)
+            reset_str = reset_raw if isinstance(reset_raw, str) else ""
+            reset_text = format_reset_date(reset_str, now=now)
+            if title == "Gemini Models" and (window_str or "").lower() == "weekly":
+                gemini_weekly = (fraction, _parse_iso_timestamp(reset_str))
             rows.append(QuotaRow(label=label, remaining_percent=pct, reset_text=reset_text))
 
         if not rows:
@@ -355,6 +368,15 @@ def parse_antigravity_usage_json(
     if not sections:
         raise QuotaFetchError("Invalid agy JSON: no quota groups found", reason="invalid-payload")
 
+    return sections, gemini_weekly
+
+
+def parse_antigravity_usage_json(
+    raw_data: str | bytes,
+    now: datetime | None = None,
+) -> list[QuotaSection]:
+    """Parse `agy -p /usage --output-format json` payload into QuotaSections."""
+    sections, _ = _parse_antigravity_usage_with_weekly(raw_data, now=now)
     return sections
 
 
@@ -770,6 +792,9 @@ def _read_temp_tail(tmp_file: IO[bytes], max_bytes: int = _STDERR_TAIL_BYTES) ->
 def fetch_antigravity(
     binary_path: str,
     timeout_seconds: int = DEFAULT_AGY_TIMEOUT_SECONDS,
+    *,
+    daily_baseline_path: Path | None = None,
+    now: datetime | None = None,
 ) -> list[QuotaSection]:
     """Run `agy -p /usage --output-format json` and parse its output."""
     cmd = _wrap_command(binary_path, ["-p", "/usage", "--output-format", "json"])
@@ -810,7 +835,35 @@ def fetch_antigravity(
         stdout_file.seek(0)
         stdout_text = stdout_file.read().decode("utf-8", errors="replace")
 
-    return parse_antigravity_usage_json(stdout_text)
+    sections, gemini_weekly = _parse_antigravity_usage_with_weekly(stdout_text, now=now)
+    if gemini_weekly is not None:
+        current_fraction, current_reset_ts = gemini_weekly
+        baseline_file = daily_baseline_path or default_gemini_baseline_path()
+        ref_now = now if now is not None else datetime.now().astimezone()
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.astimezone()
+        prev_baseline = load_gemini_baseline(baseline_file)
+        baseline = reconcile_gemini_baseline(
+            prev_baseline,
+            current_fraction=current_fraction,
+            current_reset_ts=current_reset_ts,
+            now=ref_now,
+        )
+        save_gemini_baseline(baseline_file, baseline)
+        daily_row = build_gemini_daily_row(
+            current_fraction=current_fraction,
+            day_start_fraction=baseline.day_start_fraction,
+            reset_ts=current_reset_ts,
+            now=ref_now,
+        )
+        sections = [
+            replace(section, rows=(*section.rows, daily_row))
+            if section.title == "Gemini Models"
+            else section
+            for section in sections
+        ]
+
+    return sections
 
 
 def fetch_codex(

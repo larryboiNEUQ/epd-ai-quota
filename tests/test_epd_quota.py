@@ -47,6 +47,16 @@ from epd_ai_quota.fetcher import (
     parse_antigravity_usage_json,
     parse_codex_rate_limits_result,
 )
+from epd_ai_quota.gemini import (
+    GeminiDailyBaseline,
+    build_gemini_daily_row,
+    count_gemini_remaining_workdays,
+    default_gemini_baseline_path,
+    format_quota_pct,
+    load_gemini_baseline,
+    reconcile_gemini_baseline,
+    save_gemini_baseline,
+)
 from epd_ai_quota.imaging import COLOR_BLACK, COLOR_RED, COLOR_WHITE, render_static_image
 from epd_ai_quota.lunar import format_lunar_date
 from epd_ai_quota.models import (
@@ -68,7 +78,12 @@ from epd_ai_quota.models import (
     StaticImageTarget,
 )
 from epd_ai_quota.pages import PageContext, list_pages, resolve_page
-from epd_ai_quota.pages.quota import QuotaRenderer, format_header_right_text, quota_fingerprint
+from epd_ai_quota.pages.quota import (
+    QuotaRenderer,
+    _compute_card_layout,
+    format_header_right_text,
+    quota_fingerprint,
+)
 from epd_ai_quota.pages.work import render_work_page, work_fingerprint
 from epd_ai_quota.state import (
     default_state_path,
@@ -76,6 +91,7 @@ from epd_ai_quota.state import (
     evaluate_quota_refresh,
     load_refresh_state,
     save_refresh_state,
+    write_json_atomic,
 )
 
 
@@ -2449,3 +2465,348 @@ def test_dollar_spend_refresh_policy_and_cli(
     loaded_floor = load_refresh_state(floor_state_file)
     assert loaded_floor is not None
     assert loaded_floor.items[1]["min_delta_pct"] == 10
+
+
+def test_gemini_remaining_workdays_and_baseline_reconcile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tz = timezone(timedelta(hours=8))
+    thu_morning = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)  # Thursday
+
+    # Thu -> Tue afternoon (Thu, Fri, Mon, Tue = 4)
+    tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()
+    assert count_gemini_remaining_workdays(tue_afternoon, thu_morning) == 4
+
+    # Thu -> Tue morning (Thu, Fri, Mon = 3)
+    tue_morning = datetime(2026, 12, 8, 9, 30, 0, tzinfo=tz).timestamp()
+    assert count_gemini_remaining_workdays(tue_morning, thu_morning) == 3
+
+    # Sat -> Sun (0 workdays -> floored at 1)
+    sat_morning = datetime(2026, 12, 5, 10, 0, 0, tzinfo=tz)
+    sun_afternoon = datetime(2026, 12, 6, 15, 0, 0, tzinfo=tz).timestamp()
+    assert count_gemini_remaining_workdays(sun_afternoon, sat_morning) == 1
+
+    # Unused full cycle (reset_ts None or < 86400 -> 5 workdays)
+    assert count_gemini_remaining_workdays(None, thu_morning) == 5
+    assert count_gemini_remaining_workdays(0.0, thu_morning) == 5
+
+    # Expired reset_ts -> floored at 1
+    expired_ts = datetime(2026, 12, 3, 9, 0, 0, tzinfo=tz).timestamp()
+    assert count_gemini_remaining_workdays(expired_ts, thu_morning) == 1
+
+    # Default baseline path respects Path.home()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert default_gemini_baseline_path() == tmp_path / ".cache" / "epd-ai-quota" / "gemini-daily.json"
+
+    # Initial baseline setup
+    b0 = reconcile_gemini_baseline(
+        None,
+        current_fraction=0.90,
+        current_reset_ts=tue_afternoon,
+        now=thu_morning,
+    )
+    assert b0.date_key == "2026-12-03"
+    assert b0.day_start_fraction == pytest.approx(0.90)
+    assert b0.last_fraction == pytest.approx(0.90)
+
+    # Same-day multi-client drop + idempotent repeat poll
+    thu_noon = datetime(2026, 12, 3, 12, 0, 0, tzinfo=tz)
+    b1 = reconcile_gemini_baseline(
+        b0,
+        current_fraction=0.84,
+        current_reset_ts=tue_afternoon,
+        now=thu_noon,
+    )
+    assert b1.day_start_fraction == pytest.approx(0.90)
+    assert b1.last_fraction == pytest.approx(0.84)
+
+    b1_repeat = reconcile_gemini_baseline(
+        b1,
+        current_fraction=0.84,
+        current_reset_ts=tue_afternoon,
+        now=thu_noon + timedelta(minutes=5),
+    )
+    assert b1_repeat.day_start_fraction == pytest.approx(0.90)
+    assert b1_repeat.last_fraction == pytest.approx(0.84)
+
+    # Mid-day weekly reset via reset_ts jump -> resets day_start_fraction to 1.0
+    next_week_reset = datetime(2026, 12, 10, 14, 5, 0, tzinfo=tz).timestamp()
+    b_ts_reset = reconcile_gemini_baseline(
+        b1,
+        current_fraction=0.98,
+        current_reset_ts=next_week_reset,
+        now=thu_noon + timedelta(hours=2),
+    )
+    assert b_ts_reset.day_start_fraction == pytest.approx(1.0)
+    assert b_ts_reset.last_fraction == pytest.approx(0.98)
+
+    # Mid-day weekly reset via fraction jump (> 0.02) even without reset_ts change -> 1.0
+    b_frac_reset = reconcile_gemini_baseline(
+        b1,
+        current_fraction=0.90,
+        current_reset_ts=tue_afternoon,
+        now=thu_noon + timedelta(hours=2),
+    )
+    assert b_frac_reset.day_start_fraction == pytest.approx(1.0)
+
+    # Day rollover resets day_start_fraction to new day's current_fraction
+    fri_morning = datetime(2026, 12, 4, 9, 0, 0, tzinfo=tz)
+    b_next_day = reconcile_gemini_baseline(
+        b1,
+        current_fraction=0.76,
+        current_reset_ts=tue_afternoon,
+        now=fri_morning,
+    )
+    assert b_next_day.date_key == "2026-12-04"
+    assert b_next_day.day_start_fraction == pytest.approx(0.76)
+    assert b_next_day.last_fraction == pytest.approx(0.76)
+
+    # Atomic save/load round-trip and corrupt JSON self-healing
+    baseline_file = tmp_path / "nested" / "gemini-daily.json"
+    save_gemini_baseline(baseline_file, b1)
+    assert load_gemini_baseline(baseline_file) == b1
+    assert [p.name for p in baseline_file.parent.iterdir()] == ["gemini-daily.json"]
+
+    baseline_file.write_text("{corrupt json", encoding="utf-8")
+    assert load_gemini_baseline(baseline_file) is None
+
+    write_json_atomic(baseline_file, {"date_key": "", "day_start_fraction": 0.9, "last_fraction": 0.8, "updated_at": 1.0})
+    assert load_gemini_baseline(baseline_file) is None
+
+    write_json_atomic(baseline_file, {"date_key": "2026-12-03", "day_start_fraction": 1.2, "last_fraction": 0.8, "updated_at": 1.0})
+    assert load_gemini_baseline(baseline_file) is None
+
+    write_json_atomic(baseline_file, {"date_key": "2026-12-03", "day_start_fraction": True, "last_fraction": 0.8, "updated_at": 1.0})
+    assert load_gemini_baseline(baseline_file) is None
+
+    assert load_gemini_baseline(tmp_path / "missing.json") is None
+    with pytest.raises(ValueError):
+        GeminiDailyBaseline(
+            date_key="2026-12-03",
+            reset_ts=None,
+            day_start_fraction=float("nan"),
+            last_fraction=0.5,
+            updated_at=1.0,
+        )
+
+
+def test_build_gemini_daily_row_formatting_and_clamp() -> None:
+    tz = timezone(timedelta(hours=8))
+    thu_morning = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)
+    tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()
+
+    assert format_quota_pct(0.0) == "0%"
+    assert format_quota_pct(20.0) == "20%"
+    assert format_quota_pct(19.99) == "20%"
+    assert format_quota_pct(2.44) == "2.4%"
+    assert format_quota_pct(16.1) == "16.1%"
+
+    # 80% over 4 workdays = 20% daily budget; 10% used -> 50% remaining
+    row = build_gemini_daily_row(
+        current_fraction=0.70,
+        day_start_fraction=0.80,
+        reset_ts=tue_afternoon,
+        now=thu_morning,
+    )
+    assert row.label == "今日"
+    assert row.remaining_percent == 50
+    assert row.reset_text == "已用10% / 20%"
+    assert row.min_delta_pct_floor == 10
+
+    # Decimal formatting: 0.644 / 4 = 16.1% budget, 0.024 used = 2.4%
+    decimal_row = build_gemini_daily_row(
+        current_fraction=0.620,
+        day_start_fraction=0.644,
+        reset_ts=tue_afternoon,
+        now=thu_morning,
+    )
+    assert decimal_row.reset_text == "已用2.4% / 16.1%"
+    assert decimal_row.remaining_percent == 85
+
+    # Over-budget clamps remaining_percent to 0
+    over_row = build_gemini_daily_row(
+        current_fraction=0.50,
+        day_start_fraction=0.80,
+        reset_ts=tue_afternoon,
+        now=thu_morning,
+    )
+    assert over_row.remaining_percent == 0
+    assert over_row.reset_text == "已用30% / 20%"
+
+
+def test_fetch_antigravity_updates_gemini_daily_baseline(tmp_path: Path) -> None:
+    tz = timezone(timedelta(hours=8))
+    now1 = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)
+    now2 = datetime(2026, 12, 3, 15, 0, 0, tzinfo=tz)
+    # 2026-12-08 14:05 CST == 2026-12-08T06:05:00Z -> 4 workdays from Thu 2026-12-03
+    state_counter = tmp_path / "agy_calls.txt"
+    baseline_path = tmp_path / "gemini-daily.json"
+
+    script_body = f"""
+import json
+from pathlib import Path
+
+counter_path = Path({str(state_counter)!r})
+calls = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+calls += 1
+counter_path.write_text(str(calls), encoding="utf-8")
+
+weekly_frac = 0.80 if calls == 1 else 0.70
+payload = {{
+    "status": "SUCCESS",
+    "command": {{
+        "name": "usage",
+        "data": {{
+            "groups": [
+                {{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {{
+                            "id": "gemini-5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.90,
+                            "reset_time": "2026-12-03T07:05:00Z",
+                        }},
+                        {{
+                            "id": "gemini-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": weekly_frac,
+                            "reset_time": "2026-12-08T06:05:00Z",
+                        }},
+                    ],
+                }},
+                {{
+                    "name": "Claude and GPT models (3P Orch)",
+                    "buckets": [
+                        {{
+                            "id": "3p-5h",
+                            "window": "5h",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z",
+                        }},
+                        {{
+                            "id": "3p-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.95,
+                            "reset_time": "2026-12-06T04:07:00Z",
+                        }},
+                    ],
+                }},
+            ]
+        }},
+    }},
+}}
+print(json.dumps(payload))
+"""
+    if sys.platform == "win32":
+        agy_shim = _write_python_cmd_shim(tmp_path, "agy_daily", script_body)
+    else:
+        agy_shim = tmp_path / "agy_daily"
+        agy_shim.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+        agy_shim.chmod(0o755)
+
+    first = fetch_antigravity(str(agy_shim), daily_baseline_path=baseline_path, now=now1)
+    assert [s.title for s in first] == ["Gemini Models", "Claude & GPT"]
+    assert [r.label for r in first[0].rows] == ["5小时", "周配额", "今日"]
+    assert first[0].rows[2] == QuotaRow(
+        label="今日",
+        remaining_percent=100,
+        reset_text="已用0% / 20%",
+        min_delta_pct_floor=10,
+    )
+    assert [r.label for r in first[1].rows] == ["5小时", "周配额"]
+
+    second = fetch_antigravity(str(agy_shim), daily_baseline_path=baseline_path, now=now2)
+    assert second[0].rows[1].remaining_percent == 70
+    assert second[0].rows[2] == QuotaRow(
+        label="今日",
+        remaining_percent=50,
+        reset_text="已用10% / 20%",
+        min_delta_pct_floor=10,
+    )
+
+    saved = load_gemini_baseline(baseline_path)
+    assert saved is not None
+    assert saved.day_start_fraction == pytest.approx(0.80)
+    assert saved.last_fraction == pytest.approx(0.70)
+
+
+def test_renderer_three_row_layouts_work_and_quota() -> None:
+    # Pure layout geometry checks (legacy preserved + compact 3-row layouts fit above y=275)
+    assert _compute_card_layout([2, 2, 2]) == [(39, 74), (118, 74), (197, 74)]
+    assert _compute_card_layout([2, 2, 1]) == [(40, 79), (125, 79), (210, 59)]
+    work_layout = _compute_card_layout([3, 2, 1])
+    assert work_layout == [(38, 88), (130, 74), (208, 62)]
+    assert work_layout[-1][0] + work_layout[-1][1] <= 272
+
+    quota_layout = _compute_card_layout([3, 2, 2])
+    assert quota_layout == [(38, 87), (129, 69), (202, 69)]
+    assert quota_layout[-1][0] + quota_layout[-1][1] <= 272
+
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 3, 15, 30, 0, tzinfo=tz)
+    gemini_3row = QuotaSection(
+        title="Gemini Models",
+        badge="AGY",
+        badge_style=BadgeStyle.BLACK,
+        rows=(
+            QuotaRow(label="5小时", remaining_percent=91, reset_text="1h31m后 (明天 00:05)"),
+            QuotaRow(label="周配额", remaining_percent=70, reset_text="5d15h后 (12-08 14:05)"),
+            QuotaRow(label="今日", remaining_percent=50, reset_text="已用10% / 20%", min_delta_pct_floor=10),
+        ),
+    )
+    cursor_2row = QuotaSection(
+        title="Cursor (Vertiv)",
+        badge="CUR",
+        badge_style=BadgeStyle.BLACK,
+        subtitle="01-01重置",
+        rows=(
+            QuotaRow(label="月额度", remaining_percent=86, reset_text="已用$226.9 / $1,600", used_cents=22692),
+            QuotaRow(label="今日", remaining_percent=92, reset_text="已用$5.2 / $62.6", used_cents=519, min_delta_pct_floor=10),
+        ),
+    )
+    claude_2row = QuotaSection(
+        title="Claude & GPT",
+        badge="AGY",
+        badge_style=BadgeStyle.BLACK,
+        rows=(
+            QuotaRow(label="5小时", remaining_percent=100, reset_text="满额未用"),
+            QuotaRow(label="周配额", remaining_percent=18, reset_text="2d20h后 (12-06 12:07)"),
+        ),
+    )
+    codex_1row = QuotaSection(
+        title="Codex (Plus)",
+        badge="GPT",
+        badge_style=BadgeStyle.RED,
+        rows=(QuotaRow(label="周配额", remaining_percent=83, reset_text="2d21h后 (12-06 12:27)"),),
+    )
+    codex_2row = QuotaSection(
+        title="Codex (Plus)",
+        badge="GPT",
+        badge_style=BadgeStyle.RED,
+        rows=(
+            QuotaRow(label="5小时", remaining_percent=100, reset_text="满额未用"),
+            QuotaRow(label="周配额", remaining_percent=19, reset_text="2d21h后 (12-06 12:27)"),
+        ),
+    )
+
+    for sections in (
+        (gemini_3row, cursor_2row, codex_1row),   # work: 3+2+1
+        (gemini_3row, claude_2row, codex_2row),  # quota: 3+2+2
+    ):
+        rendered = QuotaRenderer().render(
+            DashboardSnapshot(
+                generated_at=now,
+                sections=sections,
+                battery=BatteryReading.from_percent(88),
+                device_name="NRF_EPD_7836",
+                rssi=-58,
+            )
+        )
+        assert rendered.width == 400
+        assert rendered.height == 300
+        assert len(rendered.bw_bytes) == 15_000
+        assert len(rendered.red_bytes) == 15_000
+        assert rendered.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        img = Image.open(io.BytesIO(rendered.png_bytes)).convert("RGB")
+        assert img.size == (400, 300)
+        colors = {color for _, color in img.getcolors(maxcolors=16)}
+        assert colors == {COLOR_BLACK, COLOR_WHITE, COLOR_RED}

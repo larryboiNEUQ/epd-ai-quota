@@ -46,6 +46,30 @@ def format_header_right_text(dt: datetime) -> str:
     return f"{format_lunar_date(dt.date())} 更新于{dt:%H:%M}"
 
 
+def _compute_card_layout(row_counts: Sequence[int]) -> list[tuple[int, int]]:
+    """Compute (card_y, card_h) pairs for up to 3 cards inside y=38..272."""
+    counts = [max(0, min(3, c)) for c in row_counts]
+    if not counts:
+        return []
+    if not any(c >= 3 for c in counts):
+        if len(counts) >= 3 and counts[2] >= 2:
+            return [(39, 74), (118, 74), (197, 74)][: len(counts)]
+        return [(40, 79), (125, 79), (210, 59)][: len(counts)]
+
+    if tuple(counts) == (3, 2, 1):
+        return [(38, 88), (130, 74), (208, 62)]
+
+    heights = {3: 87, 2: 69, 1: 58, 0: 58}
+    y = 38
+    gap = 4
+    layout: list[tuple[int, int]] = []
+    for count in counts:
+        card_h = heights[count]
+        layout.append((y, card_h))
+        y += card_h + gap
+    return layout
+
+
 class QuotaRenderer:
     """Renders a DashboardSnapshot to quantized 400x300 BWR bitmaps and PNG bytes."""
 
@@ -153,11 +177,7 @@ class QuotaRenderer:
 
         card_x = 8
         card_w = 384
-        two_row_third = len(visible) >= 3 and len(visible[2].rows) >= 2
-        if two_row_third:
-            layout = [(39, 74), (118, 74), (197, 74)]
-        else:
-            layout = [(40, 79), (125, 79), (210, 59)]
+        layout = _compute_card_layout([len(section.rows[:3]) for section in visible])
 
         for idx, section in enumerate(visible):
             card_y, card_h = layout[idx]
@@ -199,13 +219,18 @@ class QuotaRenderer:
                 sub_font = self._fonts.get(10, bold=False)
                 draw.text((card_x + card_w - 10, badge_y + badge_h / 2.0), section.subtitle, font=sub_font, fill=COLOR_BLACK, anchor="rm")
 
-            rows = list(section.rows[:2])
+            rows = list(section.rows[:3])
             if len(rows) == 1:
                 row_y = card_y + (34 if card_h <= 62 else 41)
                 self._draw_quota_row(draw, rows[0], card_x, card_w, row_y)
-            else:
-                row_step = 22 if card_h >= 78 else 21
-                start_row_y = card_y + (31 if card_h >= 78 else 29)
+            elif len(rows) == 2:
+                row_step = 22 if card_h >= 78 else (21 if card_h >= 73 else 20)
+                start_row_y = card_y + (31 if card_h >= 78 else (29 if card_h >= 73 else 28))
+                for row_idx, row in enumerate(rows):
+                    self._draw_quota_row(draw, row, card_x, card_w, start_row_y + row_idx * row_step)
+            elif len(rows) >= 3:
+                row_step = 19
+                start_row_y = card_y + 27
                 for row_idx, row in enumerate(rows):
                     self._draw_quota_row(draw, row, card_x, card_w, start_row_y + row_idx * row_step)
 
