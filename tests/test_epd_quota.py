@@ -49,8 +49,9 @@ from epd_ai_quota.fetcher import (
 )
 from epd_ai_quota.gemini import (
     GeminiDailyBaseline,
+    _workday_overlap_seconds,
     build_gemini_daily_row,
-    count_gemini_remaining_workdays,
+    compute_gemini_daily_share,
     default_gemini_baseline_path,
     format_quota_pct,
     load_gemini_baseline,
@@ -2467,87 +2468,111 @@ def test_dollar_spend_refresh_policy_and_cli(
     assert loaded_floor.items[1]["min_delta_pct"] == 10
 
 
-def test_gemini_remaining_workdays_and_baseline_reconcile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gemini_workday_share_and_baseline_reconcile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tz = timezone(timedelta(hours=8))
+    fri_early = datetime(2026, 12, 4, 8, 0, 0, tzinfo=tz)  # Friday before 09:30
     thu_morning = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)  # Thursday
+    thu_late = datetime(2026, 12, 3, 17, 20, 0, tzinfo=tz)  # Thursday 17:20
+    tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()  # Tuesday 14:05
 
-    # Thu -> Tue afternoon (Thu, Fri, Mon, Tue = 4)
-    tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()
-    assert count_gemini_remaining_workdays(tue_afternoon, thu_morning) == 4
+    # Full morning baseline (Fri 08:00) -> Tue 14:05 (Fri 13.5h, Mon 13.5h, Tue 4h35m = 31h35m)
+    assert _workday_overlap_seconds(fri_early, datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz)) == pytest.approx(
+        (13.5 + 13.5 + 4 + 35 / 60) * 3600
+    )
+    assert compute_gemini_daily_share(
+        reset_ts=tue_afternoon,
+        day_start_at=fri_early.timestamp(),
+        tz=tz,
+    ) == pytest.approx(13.5 / (31 + 35 / 60))
 
-    # Thu -> Tue morning (Thu, Fri, Mon = 3)
-    tue_morning = datetime(2026, 12, 8, 9, 30, 0, tzinfo=tz).timestamp()
-    assert count_gemini_remaining_workdays(tue_morning, thu_morning) == 3
+    # Late afternoon baseline (Thu 17:20) -> Tue 14:05 (Thu 5h40m, Fri 13.5h, Mon 13.5h, Tue 4h35m = 37h15m)
+    assert compute_gemini_daily_share(
+        reset_ts=tue_afternoon,
+        day_start_at=thu_late.timestamp(),
+        tz=tz,
+    ) == pytest.approx((5 + 40 / 60) / (37 + 15 / 60))
 
-    # Sat -> Sun (0 workdays -> floored at 1)
+    # Unused full cycle (reset_ts None or < 86400 -> 67.5h window)
+    assert compute_gemini_daily_share(reset_ts=None, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(0.20)
+    assert compute_gemini_daily_share(reset_ts=0.0, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(0.20)
+    thu_1615 = datetime(2026, 12, 3, 16, 15, 0, tzinfo=tz)
+    assert compute_gemini_daily_share(reset_ts=None, day_start_at=thu_1615.timestamp(), tz=tz) == pytest.approx(
+        (23 - 16.25) / 67.5
+    )
+
+    # Weekend -> next week reset (0% today budget), weekend expiring before Monday (1.0 full pool)
     sat_morning = datetime(2026, 12, 5, 10, 0, 0, tzinfo=tz)
-    sun_afternoon = datetime(2026, 12, 6, 15, 0, 0, tzinfo=tz).timestamp()
-    assert count_gemini_remaining_workdays(sun_afternoon, sat_morning) == 1
+    sun_evening = datetime(2026, 12, 6, 18, 0, 0, tzinfo=tz).timestamp()
+    assert compute_gemini_daily_share(reset_ts=tue_afternoon, day_start_at=sat_morning.timestamp(), tz=tz) == 0.0
+    assert compute_gemini_daily_share(reset_ts=sun_evening, day_start_at=sat_morning.timestamp(), tz=tz) == 1.0
 
-    # Unused full cycle (reset_ts None or < 86400 -> 5 workdays)
-    assert count_gemini_remaining_workdays(None, thu_morning) == 5
-    assert count_gemini_remaining_workdays(0.0, thu_morning) == 5
-
-    # Expired reset_ts -> floored at 1
+    # Expired reset_ts -> 1.0
     expired_ts = datetime(2026, 12, 3, 9, 0, 0, tzinfo=tz).timestamp()
-    assert count_gemini_remaining_workdays(expired_ts, thu_morning) == 1
+    assert compute_gemini_daily_share(reset_ts=expired_ts, day_start_at=thu_morning.timestamp(), tz=tz) == 1.0
 
     # Default baseline path respects Path.home()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     assert default_gemini_baseline_path() == tmp_path / ".cache" / "epd-ai-quota" / "gemini-daily.json"
 
-    # Initial baseline setup
+    # Initial baseline setup locks day_start_at
     b0 = reconcile_gemini_baseline(
         None,
         current_fraction=0.90,
         current_reset_ts=tue_afternoon,
-        now=thu_morning,
+        now=thu_late,
     )
     assert b0.date_key == "2026-12-03"
     assert b0.day_start_fraction == pytest.approx(0.90)
     assert b0.last_fraction == pytest.approx(0.90)
+    assert b0.day_start_at == pytest.approx(thu_late.timestamp())
 
-    # Same-day multi-client drop + idempotent repeat poll
-    thu_noon = datetime(2026, 12, 3, 12, 0, 0, tzinfo=tz)
+    # Same-day multi-client drop + idempotent repeat poll preserve day_start_at (no clock drift)
+    thu_night = datetime(2026, 12, 3, 21, 0, 0, tzinfo=tz)
     b1 = reconcile_gemini_baseline(
         b0,
         current_fraction=0.84,
         current_reset_ts=tue_afternoon,
-        now=thu_noon,
+        now=thu_night,
     )
     assert b1.day_start_fraction == pytest.approx(0.90)
     assert b1.last_fraction == pytest.approx(0.84)
+    assert b1.day_start_at == pytest.approx(thu_late.timestamp())
+    assert b1.updated_at == pytest.approx(thu_night.timestamp())
 
     b1_repeat = reconcile_gemini_baseline(
         b1,
         current_fraction=0.84,
         current_reset_ts=tue_afternoon,
-        now=thu_noon + timedelta(minutes=5),
+        now=thu_night + timedelta(minutes=5),
     )
     assert b1_repeat.day_start_fraction == pytest.approx(0.90)
     assert b1_repeat.last_fraction == pytest.approx(0.84)
+    assert b1_repeat.day_start_at == pytest.approx(thu_late.timestamp())
 
-    # Mid-day weekly reset via reset_ts jump -> resets day_start_fraction to 1.0
+    # Mid-day weekly reset via reset_ts jump -> resets day_start_fraction to 1.0 and day_start_at to reset time
+    reset_obs_time = thu_night + timedelta(minutes=30)
     next_week_reset = datetime(2026, 12, 10, 14, 5, 0, tzinfo=tz).timestamp()
     b_ts_reset = reconcile_gemini_baseline(
         b1,
         current_fraction=0.98,
         current_reset_ts=next_week_reset,
-        now=thu_noon + timedelta(hours=2),
+        now=reset_obs_time,
     )
     assert b_ts_reset.day_start_fraction == pytest.approx(1.0)
     assert b_ts_reset.last_fraction == pytest.approx(0.98)
+    assert b_ts_reset.day_start_at == pytest.approx(reset_obs_time.timestamp())
 
-    # Mid-day weekly reset via fraction jump (> 0.02) even without reset_ts change -> 1.0
+    # Mid-day weekly reset via fraction jump (> 0.02) even without reset_ts change -> 1.0 + new day_start_at
     b_frac_reset = reconcile_gemini_baseline(
         b1,
         current_fraction=0.90,
         current_reset_ts=tue_afternoon,
-        now=thu_noon + timedelta(hours=2),
+        now=reset_obs_time,
     )
     assert b_frac_reset.day_start_fraction == pytest.approx(1.0)
+    assert b_frac_reset.day_start_at == pytest.approx(reset_obs_time.timestamp())
 
-    # Day rollover resets day_start_fraction to new day's current_fraction
+    # Day rollover resets day_start_fraction and day_start_at to new day's sample
     fri_morning = datetime(2026, 12, 4, 9, 0, 0, tzinfo=tz)
     b_next_day = reconcile_gemini_baseline(
         b1,
@@ -2558,12 +2583,43 @@ def test_gemini_remaining_workdays_and_baseline_reconcile(tmp_path: Path, monkey
     assert b_next_day.date_key == "2026-12-04"
     assert b_next_day.day_start_fraction == pytest.approx(0.76)
     assert b_next_day.last_fraction == pytest.approx(0.76)
+    assert b_next_day.day_start_at == pytest.approx(fri_morning.timestamp())
 
-    # Atomic save/load round-trip and corrupt JSON self-healing
+    # Atomic save/load round-trip, legacy v1 migration, and corrupt JSON self-healing
     baseline_file = tmp_path / "nested" / "gemini-daily.json"
     save_gemini_baseline(baseline_file, b1)
     assert load_gemini_baseline(baseline_file) == b1
     assert [p.name for p in baseline_file.parent.iterdir()] == ["gemini-daily.json"]
+
+    # Legacy v1 JSON without day_start_at migrates cleanly via updated_at
+    write_json_atomic(
+        baseline_file,
+        {
+            "date_key": "2026-12-03",
+            "reset_ts": tue_afternoon,
+            "day_start_fraction": 0.9,
+            "last_fraction": 0.84,
+            "updated_at": thu_late.timestamp(),
+        },
+    )
+    migrated = load_gemini_baseline(baseline_file)
+    assert migrated is not None
+    assert migrated.day_start_at == pytest.approx(thu_late.timestamp())
+
+    # Explicit invalid day_start_at self-heals to None
+    for bad_val in (None, True, "bad"):
+        write_json_atomic(
+            baseline_file,
+            {
+                "date_key": "2026-12-03",
+                "reset_ts": tue_afternoon,
+                "day_start_fraction": 0.9,
+                "last_fraction": 0.84,
+                "updated_at": thu_late.timestamp(),
+                "day_start_at": bad_val,
+            },
+        )
+        assert load_gemini_baseline(baseline_file) is None
 
     baseline_file.write_text("{corrupt json", encoding="utf-8")
     assert load_gemini_baseline(baseline_file) is None
@@ -2585,12 +2641,24 @@ def test_gemini_remaining_workdays_and_baseline_reconcile(tmp_path: Path, monkey
             day_start_fraction=float("nan"),
             last_fraction=0.5,
             updated_at=1.0,
+            day_start_at=1.0,
+        )
+    with pytest.raises(ValueError):
+        GeminiDailyBaseline(
+            date_key="2026-12-03",
+            reset_ts=None,
+            day_start_fraction=0.5,
+            last_fraction=0.5,
+            updated_at=1.0,
+            day_start_at=float("nan"),
         )
 
 
 def test_build_gemini_daily_row_formatting_and_clamp() -> None:
     tz = timezone(timedelta(hours=8))
-    thu_morning = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)
+    thu_early = datetime(2026, 12, 3, 9, 0, 0, tzinfo=tz)
+    thu_late = datetime(2026, 12, 3, 17, 20, 0, tzinfo=tz)
+    thu_night = datetime(2026, 12, 3, 21, 0, 0, tzinfo=tz)
     tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()
 
     assert format_quota_pct(0.0) == "0%"
@@ -2599,37 +2667,59 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
     assert format_quota_pct(2.44) == "2.4%"
     assert format_quota_pct(16.1) == "16.1%"
 
-    # 80% over 4 workdays = 20% daily budget; 10% used -> 50% remaining
+    # Unused 7-day cycle from <= 09:30 -> 20% daily share: 100% * 0.2 = 20% budget; 10% used -> 50% remaining
     row = build_gemini_daily_row(
-        current_fraction=0.70,
-        day_start_fraction=0.80,
-        reset_ts=tue_afternoon,
-        now=thu_morning,
+        current_fraction=0.90,
+        day_start_fraction=1.0,
+        reset_ts=None,
+        day_start_at=thu_early.timestamp(),
+        now=thu_early,
     )
     assert row.label == "今日"
     assert row.remaining_percent == 50
     assert row.reset_text == "已用10% / 20%"
     assert row.min_delta_pct_floor == 10
 
-    # Decimal formatting: 0.644 / 4 = 16.1% budget, 0.024 used = 2.4%
+    # Decimal formatting: 80.5% * 0.2 = 16.1% budget, 2.4% used -> 85% remaining
     decimal_row = build_gemini_daily_row(
-        current_fraction=0.620,
-        day_start_fraction=0.644,
-        reset_ts=tue_afternoon,
-        now=thu_morning,
+        current_fraction=0.781,
+        day_start_fraction=0.805,
+        reset_ts=None,
+        day_start_at=thu_early.timestamp(),
+        now=thu_early,
     )
     assert decimal_row.reset_text == "已用2.4% / 16.1%"
     assert decimal_row.remaining_percent == 85
 
     # Over-budget clamps remaining_percent to 0
     over_row = build_gemini_daily_row(
-        current_fraction=0.50,
-        day_start_fraction=0.80,
-        reset_ts=tue_afternoon,
-        now=thu_morning,
+        current_fraction=0.70,
+        day_start_fraction=1.0,
+        reset_ts=None,
+        day_start_at=thu_early.timestamp(),
+        now=thu_early,
     )
     assert over_row.remaining_percent == 0
     assert over_row.reset_text == "已用30% / 20%"
+
+    # Same-day later poll (21:00) with locked day_start_at (17:20) preserves identical budget and 100% remaining
+    at_start_row = build_gemini_daily_row(
+        current_fraction=0.80,
+        day_start_fraction=0.80,
+        reset_ts=tue_afternoon,
+        day_start_at=thu_late.timestamp(),
+        now=thu_late,
+    )
+    later_poll_row = build_gemini_daily_row(
+        current_fraction=0.80,
+        day_start_fraction=0.80,
+        reset_ts=tue_afternoon,
+        day_start_at=thu_late.timestamp(),
+        now=thu_night,
+    )
+    assert later_poll_row == at_start_row
+    assert later_poll_row.remaining_percent == 100
+    assert later_poll_row.reset_text == "已用0% / 12.2%"
 
 
 def test_fetch_antigravity_updates_gemini_daily_baseline(tmp_path: Path) -> None:
@@ -2709,7 +2799,7 @@ print(json.dumps(payload))
     assert first[0].rows[2] == QuotaRow(
         label="今日",
         remaining_percent=100,
-        reset_text="已用0% / 20%",
+        reset_text="已用0% / 23.3%",
         min_delta_pct_floor=10,
     )
     assert [r.label for r in first[1].rows] == ["5小时", "周配额"]
@@ -2718,8 +2808,8 @@ print(json.dumps(payload))
     assert second[0].rows[1].remaining_percent == 70
     assert second[0].rows[2] == QuotaRow(
         label="今日",
-        remaining_percent=50,
-        reset_text="已用10% / 20%",
+        remaining_percent=57,
+        reset_text="已用10% / 23.3%",
         min_delta_pct_floor=10,
     )
 
@@ -2727,6 +2817,7 @@ print(json.dumps(payload))
     assert saved is not None
     assert saved.day_start_fraction == pytest.approx(0.80)
     assert saved.last_fraction == pytest.approx(0.70)
+    assert saved.day_start_at == pytest.approx(now1.timestamp())
 
 
 def test_renderer_three_row_layouts_work_and_quota() -> None:

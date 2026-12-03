@@ -854,6 +854,7 @@ def fetch_antigravity(
             current_fraction=current_fraction,
             day_start_fraction=baseline.day_start_fraction,
             reset_ts=current_reset_ts,
+            day_start_at=baseline.day_start_at,
             now=ref_now,
         )
         sections = [

@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
 from .models import QuotaRow
 from .state import write_json_atomic
 
+WORKDAY_START_TIME = time(9, 30)
+WORKDAY_END_TIME = time(23, 0)
 _RESET_UNUSED_THRESHOLD_SECONDS = 86400
 _CYCLE_RESET_FRACTION_JUMP = 0.02
 _CYCLE_RESET_TS_JUMP_SECONDS = 3600
@@ -47,6 +49,7 @@ class GeminiDailyBaseline:
     day_start_fraction: float
     last_fraction: float
     updated_at: float
+    day_start_at: float
 
     def __post_init__(self) -> None:
         if not isinstance(self.date_key, str) or not self.date_key.strip():
@@ -68,6 +71,11 @@ class GeminiDailyBaseline:
             "updated_at",
             _require_finite_float(self.updated_at, "updated_at"),
         )
+        object.__setattr__(
+            self,
+            "day_start_at",
+            _require_finite_float(self.day_start_at, "day_start_at"),
+        )
 
 
 def default_gemini_baseline_path() -> Path:
@@ -87,6 +95,7 @@ def load_gemini_baseline(path: Path) -> GeminiDailyBaseline | None:
     if not isinstance(data, dict):
         return None
 
+    raw_day_start_at = data["day_start_at"] if "day_start_at" in data else data.get("updated_at")
     try:
         return GeminiDailyBaseline(
             date_key=data.get("date_key"),  # type: ignore[arg-type]
@@ -94,6 +103,7 @@ def load_gemini_baseline(path: Path) -> GeminiDailyBaseline | None:
             day_start_fraction=data.get("day_start_fraction"),  # type: ignore[arg-type]
             last_fraction=data.get("last_fraction"),  # type: ignore[arg-type]
             updated_at=data.get("updated_at"),  # type: ignore[arg-type]
+            day_start_at=raw_day_start_at,  # type: ignore[arg-type]
         )
     except (TypeError, ValueError):
         return None
@@ -109,32 +119,64 @@ def save_gemini_baseline(path: Path, baseline: GeminiDailyBaseline) -> None:
             "day_start_fraction": baseline.day_start_fraction,
             "last_fraction": baseline.last_fraction,
             "updated_at": baseline.updated_at,
+            "day_start_at": baseline.day_start_at,
         },
     )
 
 
-def count_gemini_remaining_workdays(reset_ts: float | None, now: datetime) -> int:
-    """Count remaining Mon-Fri workdays until weekly reset, floored at 1."""
-    ref_now = _resolve_now(now)
+def _workday_overlap_seconds(start_dt: datetime, end_dt: datetime) -> float:
+    """Return total overlap seconds with Mon-Fri 09:30-23:00 local work hours."""
+    if end_dt <= start_dt:
+        return 0.0
+    tz = start_dt.tzinfo
+    end_local = end_dt.astimezone(tz) if tz is not None and end_dt.tzinfo != tz else end_dt
+    total = 0.0
+    day = start_dt.date()
+    last_day = end_local.date()
+    while day <= last_day:
+        if day.weekday() < 5:
+            work_start = datetime.combine(day, WORKDAY_START_TIME, tzinfo=tz)
+            work_end = datetime.combine(day, WORKDAY_END_TIME, tzinfo=tz)
+            lo = max(work_start, start_dt)
+            hi = min(work_end, end_local)
+            if hi > lo:
+                total += (hi - lo).total_seconds()
+        day += timedelta(days=1)
+    return total
+
+
+def compute_gemini_daily_share(
+    *,
+    reset_ts: float | None,
+    day_start_at: float,
+    tz: tzinfo | None = None,
+) -> float:
+    """Compute today's share of remaining Mon-Fri 09:30-23:00 work hours until reset."""
+    resolved_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+    start_dt = datetime.fromtimestamp(
+        _require_finite_float(day_start_at, "day_start_at"),
+        tz=resolved_tz,
+    )
     if reset_ts is None or reset_ts < _RESET_UNUSED_THRESHOLD_SECONDS:
-        return 5
+        end_dt = start_dt + timedelta(days=7)
+    else:
+        valid_reset_ts = _require_finite_float(reset_ts, "reset_ts")
+        end_dt = datetime.fromtimestamp(valid_reset_ts, tz=resolved_tz)
+        if end_dt <= start_dt:
+            return 1.0
 
-    reset_dt = datetime.fromtimestamp(reset_ts, tz=ref_now.tzinfo)
-    if reset_dt <= ref_now or reset_dt.date() < ref_now.date():
-        return 1
+    total_work_secs = _workday_overlap_seconds(start_dt, end_dt)
+    if total_work_secs <= 0.0:
+        return 1.0
 
-    start_date = ref_now.date()
-    end_date = reset_dt.date()
-    total_days = (end_date - start_date).days
-    count = 0
-    for offset in range(total_days + 1):
-        day = start_date + timedelta(days=offset)
-        if day < end_date:
-            if day.weekday() < 5:
-                count += 1
-        elif day.weekday() < 5 and reset_dt.hour >= 12:
-            count += 1
-    return max(1, count)
+    next_midnight = datetime.combine(
+        start_dt.date() + timedelta(days=1),
+        time(0, 0),
+        tzinfo=resolved_tz,
+    )
+    today_end_dt = min(end_dt, next_midnight)
+    today_work_secs = _workday_overlap_seconds(start_dt, today_end_dt)
+    return max(0.0, min(1.0, today_work_secs / total_work_secs))
 
 
 def reconcile_gemini_baseline(
@@ -146,6 +188,7 @@ def reconcile_gemini_baseline(
 ) -> GeminiDailyBaseline:
     """Reconcile a new Gemini weekly sample against any prior same-day baseline."""
     ref_now = _resolve_now(now)
+    now_ts = ref_now.timestamp()
     today_key = ref_now.date().isoformat()
     frac = max(0.0, min(1.0, _require_finite_float(current_fraction, "current_fraction")))
     reset_ts = (
@@ -156,6 +199,7 @@ def reconcile_gemini_baseline(
 
     if prev is None or prev.date_key != today_key:
         day_start_fraction = frac
+        day_start_at = now_ts
     else:
         cycle_reset = (frac - prev.last_fraction > _CYCLE_RESET_FRACTION_JUMP) or (
             prev.reset_ts is not None
@@ -167,13 +211,15 @@ def reconcile_gemini_baseline(
             )
         )
         day_start_fraction = 1.0 if cycle_reset else prev.day_start_fraction
+        day_start_at = now_ts if cycle_reset else prev.day_start_at
 
     return GeminiDailyBaseline(
         date_key=today_key,
         reset_ts=reset_ts,
         day_start_fraction=day_start_fraction,
         last_fraction=frac,
-        updated_at=ref_now.timestamp(),
+        updated_at=now_ts,
+        day_start_at=day_start_at,
     )
 
 
@@ -191,12 +237,22 @@ def build_gemini_daily_row(
     current_fraction: float,
     day_start_fraction: float,
     reset_ts: float | None,
+    day_start_at: float | None = None,
     now: datetime | None = None,
 ) -> QuotaRow:
     """Build the workday-amortized '今日' QuotaRow for Gemini Models."""
     ref_now = _resolve_now(now)
-    remaining_workdays = count_gemini_remaining_workdays(reset_ts, ref_now)
-    daily_budget_pct = (day_start_fraction * 100.0) / remaining_workdays
+    effective_start_at = (
+        ref_now.timestamp()
+        if day_start_at is None
+        else _require_finite_float(day_start_at, "day_start_at")
+    )
+    share = compute_gemini_daily_share(
+        reset_ts=reset_ts,
+        day_start_at=effective_start_at,
+        tz=ref_now.tzinfo,
+    )
+    daily_budget_pct = (day_start_fraction * 100.0) * share
     today_used_pct = max(0.0, (day_start_fraction - current_fraction) * 100.0)
     today_remaining_pct = (
         0
