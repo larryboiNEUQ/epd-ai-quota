@@ -49,7 +49,7 @@ from epd_ai_quota.fetcher import (
 )
 from epd_ai_quota.gemini import (
     GeminiDailyBaseline,
-    _workday_overlap_seconds,
+    _active_window_overlap_seconds,
     build_gemini_daily_row,
     compute_gemini_daily_share,
     default_gemini_baseline_path,
@@ -2468,43 +2468,53 @@ def test_dollar_spend_refresh_policy_and_cli(
     assert loaded_floor.items[1]["min_delta_pct"] == 10
 
 
-def test_gemini_workday_share_and_baseline_reconcile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gemini_active_share_and_baseline_reconcile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tz = timezone(timedelta(hours=8))
     fri_early = datetime(2026, 12, 4, 8, 0, 0, tzinfo=tz)  # Friday before 09:30
     thu_morning = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)  # Thursday
     thu_late = datetime(2026, 12, 3, 17, 20, 0, tzinfo=tz)  # Thursday 17:20
     tue_afternoon = datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz).timestamp()  # Tuesday 14:05
 
-    # Full morning baseline (Fri 08:00) -> Tue 14:05 (Fri 13.5h, Mon 13.5h, Tue 4h35m = 31h35m)
-    assert _workday_overlap_seconds(fri_early, datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz)) == pytest.approx(
-        (13.5 + 13.5 + 4 + 35 / 60) * 3600
+    # Full morning baseline (Fri 08:00) -> Tue 14:05 (Fri-Mon 13.5h*4 + Tue 4h35m = 58h35m)
+    assert _active_window_overlap_seconds(fri_early, datetime(2026, 12, 8, 14, 5, 0, tzinfo=tz)) == pytest.approx(
+        (13.5 * 4 + 4 + 35 / 60) * 3600
     )
     assert compute_gemini_daily_share(
         reset_ts=tue_afternoon,
         day_start_at=fri_early.timestamp(),
         tz=tz,
-    ) == pytest.approx(13.5 / (31 + 35 / 60))
+    ) == pytest.approx(13.5 / (58 + 35 / 60))
 
-    # Late afternoon baseline (Thu 17:20) -> Tue 14:05 (Thu 5h40m, Fri 13.5h, Mon 13.5h, Tue 4h35m = 37h15m)
+    # Late afternoon baseline (Thu 17:20) -> Tue 14:05 (Thu 5h40m + Fri-Mon 13.5h*4 + Tue 4h35m = 64h15m)
     assert compute_gemini_daily_share(
         reset_ts=tue_afternoon,
         day_start_at=thu_late.timestamp(),
         tz=tz,
-    ) == pytest.approx((5 + 40 / 60) / (37 + 15 / 60))
+    ) == pytest.approx((5 + 40 / 60) / (5 + 40 / 60 + 13.5 * 4 + 4 + 35 / 60))
 
-    # Unused full cycle (reset_ts None or < 86400 -> 67.5h window)
-    assert compute_gemini_daily_share(reset_ts=None, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(0.20)
-    assert compute_gemini_daily_share(reset_ts=0.0, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(0.20)
+    # Unused full 7-day cycle (reset_ts None or < 86400 -> 94.5h window)
+    assert compute_gemini_daily_share(reset_ts=None, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(
+        13.5 / 94.5
+    )
+    assert compute_gemini_daily_share(reset_ts=0.0, day_start_at=fri_early.timestamp(), tz=tz) == pytest.approx(
+        13.5 / 94.5
+    )
     thu_1615 = datetime(2026, 12, 3, 16, 15, 0, tzinfo=tz)
     assert compute_gemini_daily_share(reset_ts=None, day_start_at=thu_1615.timestamp(), tz=tz) == pytest.approx(
-        (23 - 16.25) / 67.5
+        (23 - 16.25) / 94.5
     )
 
-    # Weekend -> next week reset (0% today budget), weekend expiring before Monday (1.0 full pool)
+    # Weekend -> next week reset gets Saturday's active remainder; expired same-day -> 1.0; past 23:00 -> 0.0
     sat_morning = datetime(2026, 12, 5, 10, 0, 0, tzinfo=tz)
-    sun_evening = datetime(2026, 12, 6, 18, 0, 0, tzinfo=tz).timestamp()
-    assert compute_gemini_daily_share(reset_ts=tue_afternoon, day_start_at=sat_morning.timestamp(), tz=tz) == 0.0
-    assert compute_gemini_daily_share(reset_ts=sun_evening, day_start_at=sat_morning.timestamp(), tz=tz) == 1.0
+    sat_expired = datetime(2026, 12, 5, 9, 0, 0, tzinfo=tz).timestamp()
+    sat_late = datetime(2026, 12, 5, 23, 20, 0, tzinfo=tz)
+    assert compute_gemini_daily_share(
+        reset_ts=tue_afternoon,
+        day_start_at=sat_morning.timestamp(),
+        tz=tz,
+    ) == pytest.approx(13 / (13 + 13.5 + 13.5 + 4 + 35 / 60))
+    assert compute_gemini_daily_share(reset_ts=sat_expired, day_start_at=sat_morning.timestamp(), tz=tz) == 1.0
+    assert compute_gemini_daily_share(reset_ts=tue_afternoon, day_start_at=sat_late.timestamp(), tz=tz) == 0.0
 
     # Expired reset_ts -> 1.0
     expired_ts = datetime(2026, 12, 3, 9, 0, 0, tzinfo=tz).timestamp()
@@ -2548,6 +2558,32 @@ def test_gemini_workday_share_and_baseline_reconcile(tmp_path: Path, monkeypatch
     assert b1_repeat.day_start_fraction == pytest.approx(0.90)
     assert b1_repeat.last_fraction == pytest.approx(0.84)
     assert b1_repeat.day_start_at == pytest.approx(thu_late.timestamp())
+
+    # Same-day small upward bump (< 0.02) raises day_start_fraction while preserving day_start_at
+    b_low = reconcile_gemini_baseline(
+        None,
+        current_fraction=0.56,
+        current_reset_ts=tue_afternoon,
+        now=thu_late,
+    )
+    b_bump = reconcile_gemini_baseline(
+        b_low,
+        current_fraction=0.58,
+        current_reset_ts=tue_afternoon,
+        now=thu_night,
+    )
+    assert b_bump.day_start_fraction == pytest.approx(0.58)
+    assert b_bump.last_fraction == pytest.approx(0.58)
+    assert b_bump.day_start_at == pytest.approx(thu_late.timestamp())
+    b_after_bump = reconcile_gemini_baseline(
+        b_bump,
+        current_fraction=0.57,
+        current_reset_ts=tue_afternoon,
+        now=thu_night + timedelta(minutes=5),
+    )
+    assert b_after_bump.day_start_fraction == pytest.approx(0.58)
+    assert b_after_bump.last_fraction == pytest.approx(0.57)
+    assert b_after_bump.day_start_at == pytest.approx(thu_late.timestamp())
 
     # Mid-day weekly reset via reset_ts jump -> resets day_start_fraction to 1.0 and day_start_at to reset time
     reset_obs_time = thu_night + timedelta(minutes=30)
@@ -2667,7 +2703,7 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
     assert format_quota_pct(2.44) == "2.4%"
     assert format_quota_pct(16.1) == "16.1%"
 
-    # Unused 7-day cycle from <= 09:30 -> 20% daily share: 100% * 0.2 = 20% budget; 10% used -> 50% remaining
+    # Unused 7-day cycle from <= 09:30 -> 1/7 (~14.3%) daily share: 100% * (1/7) = 14.3% budget; 10% used -> 30% remaining
     row = build_gemini_daily_row(
         current_fraction=0.90,
         day_start_fraction=1.0,
@@ -2676,11 +2712,11 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
         now=thu_early,
     )
     assert row.label == "今日"
-    assert row.remaining_percent == 50
-    assert row.reset_text == "已用10% / 20%"
+    assert row.remaining_percent == 30
+    assert row.reset_text == "已用10% / 14.3%"
     assert row.min_delta_pct_floor == 10
 
-    # Decimal formatting: 80.5% * 0.2 = 16.1% budget, 2.4% used -> 85% remaining
+    # Decimal formatting: 80.5% * (1/7) = 11.5% budget, 2.4% used -> 79% remaining
     decimal_row = build_gemini_daily_row(
         current_fraction=0.781,
         day_start_fraction=0.805,
@@ -2688,8 +2724,8 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
         day_start_at=thu_early.timestamp(),
         now=thu_early,
     )
-    assert decimal_row.reset_text == "已用2.4% / 16.1%"
-    assert decimal_row.remaining_percent == 85
+    assert decimal_row.reset_text == "已用2.4% / 11.5%"
+    assert decimal_row.remaining_percent == 79
 
     # Over-budget clamps remaining_percent to 0
     over_row = build_gemini_daily_row(
@@ -2700,7 +2736,7 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
         now=thu_early,
     )
     assert over_row.remaining_percent == 0
-    assert over_row.reset_text == "已用30% / 20%"
+    assert over_row.reset_text == "已用30% / 14.3%"
 
     # Same-day later poll (21:00) with locked day_start_at (17:20) preserves identical budget and 100% remaining
     at_start_row = build_gemini_daily_row(
@@ -2719,14 +2755,14 @@ def test_build_gemini_daily_row_formatting_and_clamp() -> None:
     )
     assert later_poll_row == at_start_row
     assert later_poll_row.remaining_percent == 100
-    assert later_poll_row.reset_text == "已用0% / 12.2%"
+    assert later_poll_row.reset_text == "已用0% / 7.1%"
 
 
 def test_fetch_antigravity_updates_gemini_daily_baseline(tmp_path: Path) -> None:
     tz = timezone(timedelta(hours=8))
     now1 = datetime(2026, 12, 3, 10, 0, 0, tzinfo=tz)
     now2 = datetime(2026, 12, 3, 15, 0, 0, tzinfo=tz)
-    # 2026-12-08 14:05 CST == 2026-12-08T06:05:00Z -> 4 workdays from Thu 2026-12-03
+    # 2026-12-08 14:05 CST == 2026-12-08T06:05:00Z -> Thu 10:00..Tue 14:05 = 71h35m active hours
     state_counter = tmp_path / "agy_calls.txt"
     baseline_path = tmp_path / "gemini-daily.json"
 
@@ -2799,7 +2835,7 @@ print(json.dumps(payload))
     assert first[0].rows[2] == QuotaRow(
         label="今日",
         remaining_percent=100,
-        reset_text="已用0% / 23.3%",
+        reset_text="已用0% / 14.5%",
         min_delta_pct_floor=10,
     )
     assert [r.label for r in first[1].rows] == ["5小时", "周配额"]
@@ -2808,8 +2844,8 @@ print(json.dumps(payload))
     assert second[0].rows[1].remaining_percent == 70
     assert second[0].rows[2] == QuotaRow(
         label="今日",
-        remaining_percent=57,
-        reset_text="已用10% / 23.3%",
+        remaining_percent=31,
+        reset_text="已用10% / 14.5%",
         min_delta_pct_floor=10,
     )
 

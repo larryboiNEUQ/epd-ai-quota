@@ -1,4 +1,4 @@
-"""Local daily baseline tracking and workday-amortized quota rows for Gemini Models."""
+"""Local daily baseline tracking and active-hours-amortized quota rows for Gemini Models."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from typing import Any
 from .models import QuotaRow
 from .state import write_json_atomic
 
-WORKDAY_START_TIME = time(9, 30)
-WORKDAY_END_TIME = time(23, 0)
+ACTIVE_START_TIME = time(9, 30)
+ACTIVE_END_TIME = time(23, 0)
 _RESET_UNUSED_THRESHOLD_SECONDS = 86400
 _CYCLE_RESET_FRACTION_JUMP = 0.02
 _CYCLE_RESET_TS_JUMP_SECONDS = 3600
@@ -124,8 +124,8 @@ def save_gemini_baseline(path: Path, baseline: GeminiDailyBaseline) -> None:
     )
 
 
-def _workday_overlap_seconds(start_dt: datetime, end_dt: datetime) -> float:
-    """Return total overlap seconds with Mon-Fri 09:30-23:00 local work hours."""
+def _active_window_overlap_seconds(start_dt: datetime, end_dt: datetime) -> float:
+    """Return total overlap seconds with Mon-Sun 09:30-23:00 local active hours."""
     if end_dt <= start_dt:
         return 0.0
     tz = start_dt.tzinfo
@@ -134,13 +134,12 @@ def _workday_overlap_seconds(start_dt: datetime, end_dt: datetime) -> float:
     day = start_dt.date()
     last_day = end_local.date()
     while day <= last_day:
-        if day.weekday() < 5:
-            work_start = datetime.combine(day, WORKDAY_START_TIME, tzinfo=tz)
-            work_end = datetime.combine(day, WORKDAY_END_TIME, tzinfo=tz)
-            lo = max(work_start, start_dt)
-            hi = min(work_end, end_local)
-            if hi > lo:
-                total += (hi - lo).total_seconds()
+        active_start = datetime.combine(day, ACTIVE_START_TIME, tzinfo=tz)
+        active_end = datetime.combine(day, ACTIVE_END_TIME, tzinfo=tz)
+        lo = max(active_start, start_dt)
+        hi = min(active_end, end_local)
+        if hi > lo:
+            total += (hi - lo).total_seconds()
         day += timedelta(days=1)
     return total
 
@@ -151,7 +150,7 @@ def compute_gemini_daily_share(
     day_start_at: float,
     tz: tzinfo | None = None,
 ) -> float:
-    """Compute today's share of remaining Mon-Fri 09:30-23:00 work hours until reset."""
+    """Compute today's share of remaining Mon-Sun 09:30-23:00 active hours until reset."""
     resolved_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
     start_dt = datetime.fromtimestamp(
         _require_finite_float(day_start_at, "day_start_at"),
@@ -165,8 +164,8 @@ def compute_gemini_daily_share(
         if end_dt <= start_dt:
             return 1.0
 
-    total_work_secs = _workday_overlap_seconds(start_dt, end_dt)
-    if total_work_secs <= 0.0:
+    total_active_secs = _active_window_overlap_seconds(start_dt, end_dt)
+    if total_active_secs <= 0.0:
         return 1.0
 
     next_midnight = datetime.combine(
@@ -175,8 +174,8 @@ def compute_gemini_daily_share(
         tzinfo=resolved_tz,
     )
     today_end_dt = min(end_dt, next_midnight)
-    today_work_secs = _workday_overlap_seconds(start_dt, today_end_dt)
-    return max(0.0, min(1.0, today_work_secs / total_work_secs))
+    today_active_secs = _active_window_overlap_seconds(start_dt, today_end_dt)
+    return max(0.0, min(1.0, today_active_secs / total_active_secs))
 
 
 def reconcile_gemini_baseline(
@@ -210,7 +209,7 @@ def reconcile_gemini_baseline(
                 or reset_ts - prev.reset_ts > _CYCLE_RESET_TS_JUMP_SECONDS
             )
         )
-        day_start_fraction = 1.0 if cycle_reset else prev.day_start_fraction
+        day_start_fraction = 1.0 if cycle_reset else max(prev.day_start_fraction, frac)
         day_start_at = now_ts if cycle_reset else prev.day_start_at
 
     return GeminiDailyBaseline(
@@ -240,7 +239,7 @@ def build_gemini_daily_row(
     day_start_at: float | None = None,
     now: datetime | None = None,
 ) -> QuotaRow:
-    """Build the workday-amortized '今日' QuotaRow for Gemini Models."""
+    """Build the active-hours-amortized '今日' QuotaRow for Gemini Models."""
     ref_now = _resolve_now(now)
     effective_start_at = (
         ref_now.timestamp()
