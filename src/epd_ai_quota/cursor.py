@@ -1,4 +1,4 @@
-"""Cursor Enterprise quota fetching and parsing from local state.vscdb + DashboardService."""
+"""Cursor Enterprise quota fetching and parsing from local CLI auth / state.vscdb + DashboardService."""
 
 from __future__ import annotations
 
@@ -26,6 +26,27 @@ _CACHED_TEAM_KEY = "cursorAuth/cachedTeam"
 _TEAM_SPEND_PAGE_SIZE = 20
 _FILTERED_USAGE_PAGE_SIZE = 500
 _FILTERED_USAGE_MAX_PAGES = 20
+
+
+def default_cursor_cli_auth_path() -> Path:
+    """Return the Cursor CLI auth.json path (CURSOR_CLI_AUTH_PATH env or ~/.grok/auth.json)."""
+    override = os.environ.get("CURSOR_CLI_AUTH_PATH", "").strip()
+    if override:
+        return Path(os.path.expandvars(os.path.expanduser(override)))
+    return Path.home() / ".grok" / "auth.json"
+
+
+def _default_cursor_plain_auth_path() -> Path:
+    """Return the standard plain Cursor CLI auth.json path for the current OS."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return base / "Cursor" / "auth.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Cursor" / "auth.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "cursor" / "auth.json"
 
 
 def default_cursor_state_db_path() -> Path:
@@ -56,7 +77,97 @@ def _decode_db_text(raw: Any) -> str | None:
     return str(raw).strip() or None
 
 
-def load_cursor_credentials(db_path: Path | None = None) -> tuple[str, str, int | None]:
+def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _extract_backend_url(mapping: dict[str, Any]) -> str:
+    for key in ("backendUrl", "backend_url"):
+        val = mapping.get(key)
+        if isinstance(val, str):
+            cleaned = val.strip().rstrip("/")
+            if cleaned.startswith(("http://", "https://")):
+                return cleaned
+    return DEFAULT_CURSOR_BACKEND_URL
+
+
+def _extract_optional_team_id(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+) -> int | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        try:
+            parsed = _parse_optional_non_bool_int(
+                raw,
+                key,
+                min_value=None,
+                allow_numeric_str=True,
+            )
+        except QuotaFetchError:
+            continue
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def load_cursor_cli_credentials(
+    auth_path: Path | None = None,
+) -> tuple[str, str, int | None]:
+    """Load Cursor access token, backend URL, and optional teamId from Cursor CLI auth.json."""
+    resolved = auth_path if auth_path is not None else default_cursor_cli_auth_path()
+    if not resolved.is_file():
+        raise QuotaFetchError(
+            f"Cursor CLI auth file not found: {resolved}",
+            reason="missing-auth",
+        )
+
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+        root = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+        raise QuotaFetchError(
+            f"Failed to read Cursor CLI auth file {resolved}: {exc}",
+            reason="missing-auth",
+        ) from exc
+
+    if not isinstance(root, dict):
+        raise QuotaFetchError(
+            f"Invalid Cursor CLI auth file {resolved}: root is not an object",
+            reason="missing-auth",
+        )
+
+    session = root.get("cursor::session")
+    if isinstance(session, dict):
+        token = _first_non_empty_str(session, ("key", "accessToken", "access_token"))
+        if token:
+            team_id = _extract_optional_team_id(session, ("cursor_team_id", "teamId"))
+            backend_url = _extract_backend_url(session)
+            return token, backend_url, team_id
+
+    token = _first_non_empty_str(root, ("accessToken", "access_token"))
+    if token:
+        team_id = _extract_optional_team_id(root, ("teamId", "cursor_team_id"))
+        backend_url = _extract_backend_url(root)
+        return token, backend_url, team_id
+
+    raise QuotaFetchError(
+        f"Cursor CLI access token missing in {resolved}",
+        reason="missing-auth",
+    )
+
+
+def load_cursor_state_db_credentials(
+    db_path: Path | None = None,
+) -> tuple[str, str, int | None]:
     """Load Cursor access token, backend URL, and optional cached teamId from state.vscdb."""
     resolved = db_path if db_path is not None else default_cursor_state_db_path()
     if not resolved.is_file():
@@ -113,6 +224,77 @@ def load_cursor_credentials(db_path: Path | None = None) -> tuple[str, str, int 
             cached_team_id = None
 
     return token, backend_url, cached_team_id
+
+
+def _load_cursor_credential_candidates(
+    *,
+    cli_auth_path: Path | None = None,
+    db_path: Path | None = None,
+) -> list[tuple[str, str, int | None]]:
+    loaders = []
+    if cli_auth_path is not None and db_path is not None:
+        loaders.append(lambda p=cli_auth_path: load_cursor_cli_credentials(p))
+        loaders.append(lambda p=db_path: load_cursor_state_db_credentials(p))
+    elif cli_auth_path is not None:
+        loaders.append(lambda p=cli_auth_path: load_cursor_cli_credentials(p))
+    elif db_path is not None:
+        loaders.append(lambda p=db_path: load_cursor_state_db_credentials(p))
+    else:
+        cli_env = os.environ.get("CURSOR_CLI_AUTH_PATH", "").strip()
+        db_env = os.environ.get("CURSOR_STATE_DB", "").strip()
+        if cli_env and db_env:
+            loaders.append(lambda: load_cursor_cli_credentials(default_cursor_cli_auth_path()))
+            loaders.append(lambda: load_cursor_state_db_credentials(default_cursor_state_db_path()))
+        elif cli_env:
+            loaders.append(lambda: load_cursor_cli_credentials(default_cursor_cli_auth_path()))
+        elif db_env:
+            loaders.append(lambda: load_cursor_state_db_credentials(default_cursor_state_db_path()))
+        else:
+            grok_path = default_cursor_cli_auth_path()
+            plain_path = _default_cursor_plain_auth_path()
+            loaders.append(lambda p=grok_path: load_cursor_cli_credentials(p))
+            if os.path.normcase(os.path.abspath(plain_path)) != os.path.normcase(
+                os.path.abspath(grok_path)
+            ):
+                loaders.append(lambda p=plain_path: load_cursor_cli_credentials(p))
+            loaders.append(lambda: load_cursor_state_db_credentials(default_cursor_state_db_path()))
+
+    candidates: list[tuple[str, str, int | None]] = []
+    seen: set[tuple[str, str]] = set()
+    errors: list[QuotaFetchError] = []
+    for loader in loaders:
+        try:
+            token, backend_url, cached_team_id = loader()
+        except QuotaFetchError as exc:
+            errors.append(exc)
+            continue
+        key = (token, backend_url)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((token, backend_url, cached_team_id))
+
+    if not candidates:
+        if len(loaders) == 1:
+            raise errors[0]
+        for err in reversed(errors):
+            if err.reason == "missing-auth":
+                raise err
+        raise QuotaFetchError(str(errors[-1]), reason="missing-auth")
+
+    return candidates
+
+
+def load_cursor_credentials(
+    db_path: Path | None = None,
+    *,
+    cli_auth_path: Path | None = None,
+) -> tuple[str, str, int | None]:
+    """Load highest-priority Cursor credentials (CLI auth preferred, fallback to state.vscdb)."""
+    return _load_cursor_credential_candidates(
+        cli_auth_path=cli_auth_path,
+        db_path=db_path,
+    )[0]
 
 
 def _parse_json_dict(raw_data: str | bytes, label: str) -> dict[str, Any]:
@@ -727,15 +909,15 @@ def _post_connect_json(
         ) from exc
 
 
-def fetch_cursor(
-    timeout_seconds: int = DEFAULT_CURSOR_TIMEOUT_SECONDS,
-    db_path: Path | None = None,
-    now: datetime | None = None,
+def _fetch_cursor_with_credentials(
+    *,
+    token: str,
+    backend_url: str,
+    cached_team_id: int | None,
+    deadline: float,
+    timeout_seconds: int,
+    now: datetime | None,
 ) -> QuotaSection:
-    """Fetch personal Cursor Enterprise monthly and dynamic daily dollar spend quota."""
-    token, backend_url, cached_team_id = load_cursor_credentials(db_path=db_path)
-    deadline = time.monotonic() + float(timeout_seconds)
-
     me_raw = _post_connect_json(
         f"{backend_url}/aiserver.v1.DashboardService/GetMe",
         {},
@@ -806,3 +988,35 @@ def fetch_cursor(
         today_used_cents=round(today_charged_float),
         now=ref_now,
     )
+
+
+def fetch_cursor(
+    timeout_seconds: int = DEFAULT_CURSOR_TIMEOUT_SECONDS,
+    db_path: Path | None = None,
+    now: datetime | None = None,
+    *,
+    cli_auth_path: Path | None = None,
+) -> QuotaSection:
+    """Fetch personal Cursor Enterprise monthly and dynamic daily dollar spend quota."""
+    candidates = _load_cursor_credential_candidates(
+        cli_auth_path=cli_auth_path,
+        db_path=db_path,
+    )
+    deadline = time.monotonic() + float(timeout_seconds)
+
+    for index, (token, backend_url, cached_team_id) in enumerate(candidates):
+        try:
+            return _fetch_cursor_with_credentials(
+                token=token,
+                backend_url=backend_url,
+                cached_team_id=cached_team_id,
+                deadline=deadline,
+                timeout_seconds=timeout_seconds,
+                now=now,
+            )
+        except QuotaFetchError as exc:
+            if exc.reason == "missing-auth" and index + 1 < len(candidates):
+                continue
+            raise
+
+    raise QuotaFetchError("Cursor credentials unavailable", reason="missing-auth")

@@ -23,9 +23,11 @@ from epd_ai_quota.cli import main, parse_args
 from epd_ai_quota.config import ConfigError, load_config
 from epd_ai_quota.cursor import (
     count_remaining_workdays,
+    default_cursor_cli_auth_path,
     default_cursor_state_db_path,
     fetch_cursor,
     format_cents_as_dollars,
+    load_cursor_cli_credentials,
     load_cursor_credentials,
     local_day_window_ms,
     parse_cursor_filtered_usage_page_json,
@@ -1994,6 +1996,312 @@ def test_load_cursor_credentials_and_http_error_redaction(
         ("月额度", 86, "已用$226.9 / $1,600"),
         ("今日", 92, "已用$5.2 / $62.6"),
     ]
+
+
+def test_load_cursor_cli_credentials_parsing_and_env_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURSOR_CLI_AUTH_PATH", raising=False)
+    monkeypatch.delenv("CURSOR_STATE_DB", raising=False)
+
+    # 1. Missing file -> missing-auth
+    missing_auth = tmp_path / "missing_auth.json"
+    with pytest.raises(QuotaFetchError) as exc_missing:
+        load_cursor_cli_credentials(missing_auth)
+    assert exc_missing.value.reason == "missing-auth"
+
+    # 2. Corrupt JSON, non-dict root, non-UTF8 bytes -> missing-auth
+    corrupt_auth = tmp_path / "corrupt.json"
+    corrupt_auth.write_text("{not json", encoding="utf-8")
+    with pytest.raises(QuotaFetchError) as exc_corrupt:
+        load_cursor_cli_credentials(corrupt_auth)
+    assert exc_corrupt.value.reason == "missing-auth"
+
+    list_root = tmp_path / "list.json"
+    list_root.write_text("[]", encoding="utf-8")
+    with pytest.raises(QuotaFetchError) as exc_list:
+        load_cursor_cli_credentials(list_root)
+    assert exc_list.value.reason == "missing-auth"
+
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(QuotaFetchError) as exc_utf8:
+        load_cursor_cli_credentials(bad_utf8)
+    assert exc_utf8.value.reason == "missing-auth"
+
+    # 3. Plain Cursor CLI OS-secret-store placeholder -> missing-auth
+    secret_store_placeholder = tmp_path / "os_secret_store.json"
+    secret_store_placeholder.write_text(
+        json.dumps({"storedIn": "os-secret-store"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(QuotaFetchError) as exc_placeholder:
+        load_cursor_cli_credentials(secret_store_placeholder)
+    assert exc_placeholder.value.reason == "missing-auth"
+
+    # 4. Grok-backed ~/.grok/auth.json cursor::session format with numeric string cursor_team_id
+    grok_auth = tmp_path / "grok_auth.json"
+    grok_auth.write_text(
+        json.dumps({
+            "cursor::session": {
+                "key": "cur_cli_grok_token_001",
+                "cursor_team_id": "4427858",
+                "backendUrl": "https://api2.cursor.sh/",
+            }
+        }),
+        encoding="utf-8",
+    )
+    assert load_cursor_cli_credentials(grok_auth) == (
+        "cur_cli_grok_token_001",
+        "https://api2.cursor.sh",
+        4427858,
+    )
+
+    # Invalid optional cursor_team_id is ignored cleanly -> None
+    grok_bad_team = tmp_path / "grok_bad_team.json"
+    grok_bad_team.write_text(
+        json.dumps({
+            "cursor::session": {
+                "key": "cur_cli_grok_token_002",
+                "cursor_team_id": "not-a-number",
+                "backendUrl": "ftp://ignored.invalid",
+            }
+        }),
+        encoding="utf-8",
+    )
+    assert load_cursor_cli_credentials(grok_bad_team) == (
+        "cur_cli_grok_token_002",
+        "https://api2.cursor.sh",
+        None,
+    )
+
+    # 5. Plain Cursor CLI auth.json format (top-level accessToken)
+    plain_auth = tmp_path / "plain_auth.json"
+    plain_auth.write_text(
+        json.dumps({
+            "accessToken": "cur_cli_plain_token_003",
+            "teamId": 88,
+            "backend_url": "https://custom.cursor.example/",
+        }),
+        encoding="utf-8",
+    )
+    assert load_cursor_cli_credentials(plain_auth) == (
+        "cur_cli_plain_token_003",
+        "https://custom.cursor.example",
+        88,
+    )
+
+    # 6. CURSOR_CLI_AUTH_PATH env override
+    monkeypatch.setenv("CURSOR_CLI_AUTH_PATH", str(grok_auth))
+    assert default_cursor_cli_auth_path() == grok_auth
+    assert load_cursor_credentials() == (
+        "cur_cli_grok_token_001",
+        "https://api2.cursor.sh",
+        4427858,
+    )
+
+
+def test_cursor_default_precedence_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURSOR_CLI_AUTH_PATH", raising=False)
+    monkeypatch.delenv("CURSOR_STATE_DB", raising=False)
+
+    grok_auth = tmp_path / "grok" / "auth.json"
+    plain_auth = tmp_path / "plain" / "auth.json"
+    state_db = tmp_path / "desktop" / "state.vscdb"
+    grok_auth.parent.mkdir(parents=True)
+    plain_auth.parent.mkdir(parents=True)
+    state_db.parent.mkdir(parents=True)
+
+    monkeypatch.setattr("epd_ai_quota.cursor.default_cursor_cli_auth_path", lambda: grok_auth)
+    monkeypatch.setattr("epd_ai_quota.cursor._default_cursor_plain_auth_path", lambda: plain_auth)
+    monkeypatch.setattr("epd_ai_quota.cursor.default_cursor_state_db_path", lambda: state_db)
+
+    _write_cursor_state_db(
+        state_db,
+        token="cur_desktop_token",
+        backend_url="https://api2.cursor.sh",
+        cached_team={"teamId": 77},
+    )
+    grok_auth.write_text(
+        json.dumps({"cursor::session": {"key": "cur_grok_token", "cursor_team_id": "99"}}),
+        encoding="utf-8",
+    )
+
+    # When both CLI auth and state.vscdb exist, CLI auth wins
+    assert load_cursor_credentials() == ("cur_grok_token", "https://api2.cursor.sh", 99)
+
+    # When grok auth is missing and plain auth is os-secret-store placeholder, fall back to state.vscdb
+    grok_auth.unlink()
+    plain_auth.write_text(json.dumps({"storedIn": "os-secret-store"}), encoding="utf-8")
+    assert load_cursor_credentials() == ("cur_desktop_token", "https://api2.cursor.sh", 77)
+
+    # When plain auth has a real accessToken, it takes precedence over state.vscdb
+    plain_auth.write_text(json.dumps({"accessToken": "cur_plain_token"}), encoding="utf-8")
+    assert load_cursor_credentials() == ("cur_plain_token", "https://api2.cursor.sh", None)
+
+    # When all default sources are missing/corrupt, raise missing-auth
+    plain_auth.unlink()
+    state_db.write_text("not sqlite", encoding="utf-8")
+    with pytest.raises(QuotaFetchError) as exc_all:
+        load_cursor_credentials()
+    assert exc_all.value.reason == "missing-auth"
+
+
+def test_fetch_cursor_retries_fallback_candidate_only_on_auth_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURSOR_CLI_AUTH_PATH", raising=False)
+    monkeypatch.delenv("CURSOR_STATE_DB", raising=False)
+
+    cli_token = "cur_cli_expired_secret_token"
+    db_token = "cur_db_fresh_secret_token"
+    grok_auth = tmp_path / "auth.json"
+    plain_auth = tmp_path / "missing_plain.json"
+    state_db = tmp_path / "state.vscdb"
+    grok_auth.write_text(
+        json.dumps({"cursor::session": {"key": cli_token, "cursor_team_id": "77"}}),
+        encoding="utf-8",
+    )
+    _write_cursor_state_db(
+        state_db,
+        token=db_token,
+        backend_url="https://api2.cursor.sh",
+        cached_team={"teamId": 77},
+    )
+
+    monkeypatch.setattr("epd_ai_quota.cursor.default_cursor_cli_auth_path", lambda: grok_auth)
+    monkeypatch.setattr("epd_ai_quota.cursor._default_cursor_plain_auth_path", lambda: plain_auth)
+    monkeypatch.setattr("epd_ai_quota.cursor.default_cursor_state_db_path", lambda: state_db)
+
+    tz = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 2, 14, 0, 0, tzinfo=tz)
+    cycle_start_ms = str(int(datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+    cycle_end_ms = str(int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=tz).timestamp() * 1000))
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    seen_auth_headers: list[str] = []
+
+    def fake_urlopen_fallback(req: urllib.request.Request, timeout: float = 30) -> _FakeResp:
+        del timeout
+        auth = req.get_header("Authorization") or ""
+        seen_auth_headers.append(auth)
+        if auth == f"Bearer {cli_token}":
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=401,
+                msg="Unauthorized",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(f"expired {cli_token}".encode("utf-8")),
+            )
+        if req.full_url.endswith("/GetMe"):
+            return _FakeResp(
+                json.dumps({"email": "alice@vertiv.com", "userId": "9001", "teamId": 77}).encode()
+            )
+        if req.full_url.endswith("/GetTeams"):
+            return _FakeResp(
+                json.dumps({"teams": [{"id": 77, "name": "Vertiv", "isEnterprise": True}]}).encode()
+            )
+        if req.full_url.endswith("/GetTeamSpend"):
+            return _FakeResp(
+                json.dumps({
+                    "subscriptionCycleStart": cycle_start_ms,
+                    "nextCycleStart": cycle_end_ms,
+                    "teamMemberSpend": [
+                        {
+                            "userId": 9001,
+                            "email": "alice@vertiv.com",
+                            "effectivePerUserLimitDollars": 1600,
+                            "overallSpendCents": 16000,
+                        },
+                    ],
+                }).encode()
+            )
+        if req.full_url.endswith("/GetFilteredUsageEvents"):
+            return _FakeResp(
+                json.dumps({"totalUsageEventsCount": 0, "usageEventsDisplay": []}).encode()
+            )
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_fallback)
+    section = fetch_cursor(timeout_seconds=10, now=now)
+    assert section.title == "Cursor (Vertiv)"
+    assert seen_auth_headers[0] == f"Bearer {cli_token}"
+    assert seen_auth_headers[1:] == [f"Bearer {db_token}"] * 4
+
+    # All candidates fail with 401 -> raises missing-auth with tokens redacted
+    seen_all_fail: list[str] = []
+
+    def fake_urlopen_all_401(req: urllib.request.Request, timeout: float = 30) -> _FakeResp:
+        del timeout
+        auth = req.get_header("Authorization") or ""
+        seen_all_fail.append(auth)
+        tok = auth.removeprefix("Bearer ")
+        raise urllib.error.HTTPError(
+            url=req.full_url,
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(f"bad token {tok}".encode("utf-8")),
+        )
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_all_401)
+    with pytest.raises(QuotaFetchError) as exc_all_401:
+        fetch_cursor(timeout_seconds=10, now=now)
+    assert exc_all_401.value.reason == "missing-auth"
+    assert cli_token not in str(exc_all_401.value)
+    assert db_token not in str(exc_all_401.value)
+    assert "[REDACTED]" in str(exc_all_401.value)
+    assert seen_all_fail == [f"Bearer {cli_token}", f"Bearer {db_token}"]
+
+    # Non-auth failure (HTTP 500 or timeout) on candidate 1 must NOT retry candidate 2
+    seen_500: list[str] = []
+
+    def fake_urlopen_500(req: urllib.request.Request, timeout: float = 30) -> _FakeResp:
+        del timeout
+        seen_500.append(req.get_header("Authorization") or "")
+        raise urllib.error.HTTPError(
+            url=req.full_url,
+            code=500,
+            msg="Internal Server Error",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b"server boom"),
+        )
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_500)
+    with pytest.raises(QuotaFetchError) as exc_500:
+        fetch_cursor(timeout_seconds=10, now=now)
+    assert exc_500.value.reason == "provider-error"
+    assert seen_500 == [f"Bearer {cli_token}"]
+
+    seen_timeout: list[str] = []
+
+    def fake_urlopen_timeout(req: urllib.request.Request, timeout: float = 30) -> _FakeResp:
+        del timeout
+        seen_timeout.append(req.get_header("Authorization") or "")
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("epd_ai_quota.cursor.urllib.request.urlopen", fake_urlopen_timeout)
+    with pytest.raises(QuotaFetchError) as exc_timeout:
+        fetch_cursor(timeout_seconds=10, now=now)
+    assert exc_timeout.value.reason == "timeout"
+    assert seen_timeout == [f"Bearer {cli_token}"]
 
 
 def test_parse_cursor_realtime_endpoints() -> None:
