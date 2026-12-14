@@ -3164,6 +3164,89 @@ print(json.dumps(payload))
     assert saved.day_start_at == pytest.approx(now1.timestamp())
 
 
+def test_fetch_antigravity_disables_cli_auto_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_record = tmp_path / "agy_env.json"
+    baseline_path = tmp_path / "gemini-daily.json"
+    now = datetime(2026, 12, 3, 10, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+
+    script_body = f"""
+import json
+import os
+from pathlib import Path
+
+Path({str(env_record)!r}).write_text(
+    json.dumps({{"AGY_CLI_DISABLE_AUTO_UPDATE": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")}}),
+    encoding="utf-8",
+)
+payload = {{
+    "status": "SUCCESS",
+    "command": {{
+        "name": "usage",
+        "data": {{
+            "groups": [
+                {{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {{
+                            "id": "gemini-5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.90,
+                            "reset_time": "2026-12-03T07:05:00Z",
+                        }},
+                        {{
+                            "id": "gemini-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.80,
+                            "reset_time": "2026-12-08T06:05:00Z",
+                        }},
+                    ],
+                }},
+                {{
+                    "name": "Claude and GPT models (3P Orch)",
+                    "buckets": [
+                        {{
+                            "id": "3p-5h",
+                            "window": "5h",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z",
+                        }},
+                        {{
+                            "id": "3p-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.95,
+                            "reset_time": "2026-12-06T04:07:00Z",
+                        }},
+                    ],
+                }},
+            ]
+        }},
+    }},
+}}
+print(json.dumps(payload))
+"""
+    if sys.platform == "win32":
+        agy_shim = _write_python_cmd_shim(tmp_path, "agy_env_check", script_body)
+    else:
+        agy_shim = tmp_path / "agy_env_check"
+        agy_shim.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+        agy_shim.chmod(0o755)
+
+    for parent_value in (None, "1", "0"):
+        env_record.unlink(missing_ok=True)
+        if parent_value is None:
+            monkeypatch.delenv("AGY_CLI_DISABLE_AUTO_UPDATE", raising=False)
+        else:
+            monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", parent_value)
+        sections = fetch_antigravity(str(agy_shim), daily_baseline_path=baseline_path, now=now)
+        assert [s.title for s in sections] == ["Gemini Models", "Claude & GPT"]
+        assert json.loads(env_record.read_text(encoding="utf-8")) == {
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
+        }
+
+
 def test_renderer_three_row_layouts_work_and_quota() -> None:
     # Pure layout geometry checks (legacy preserved + compact 3-row layouts fit above y=275)
     assert _compute_card_layout([2, 2, 2]) == [(39, 74), (118, 74), (197, 74)]

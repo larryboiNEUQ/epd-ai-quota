@@ -798,6 +798,9 @@ def fetch_antigravity(
 ) -> list[QuotaSection]:
     """Run `agy -p /usage --output-format json` and parse its output."""
     cmd = _wrap_command(binary_path, ["-p", "/usage", "--output-format", "json"])
+    # Skip agy's update check before touching last_check.timestamp / --bg-updater; agy checks exact == "true".
+    agy_env = _augmented_env()
+    agy_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     with (
         tempfile.TemporaryFile(mode="w+b") as stdout_file,
         tempfile.TemporaryFile(mode="w+b") as stderr_file,
@@ -807,7 +810,7 @@ def fetch_antigravity(
             stdin=subprocess.DEVNULL,
             stdout=stdout_file,
             stderr=stderr_file,
-            env=_augmented_env(),
+            env=agy_env,
             text=False,
         )
         try:
